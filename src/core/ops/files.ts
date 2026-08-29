@@ -8,6 +8,7 @@
 import type { Operation } from './contract.ts';
 import { OperationError } from './contract.ts';
 import { validateFilename, validatePageSlug, validateUploadPath } from './context.ts';
+import { isTranscriptSourceArchivePath } from '../transcripts/source-archive.ts';
 
 // --- File Operations ---
 
@@ -52,13 +53,30 @@ const file_upload: Operation = {
   scope: 'admin',
   localOnly: true,
   handler: async (ctx, p) => {
-    if (ctx.dryRun) return { dry_run: true, action: 'file_upload', path: p.path };
+    const requestedPath = p.path as string;
+    // Raw transcript evidence is never an upload/read surface, even for the
+    // trusted local CLI and even when process.cwd() happens to contain
+    // ~/.gbrain. Check both the spelling supplied by the caller and the
+    // validated real path below so parent-symlink aliases cannot bypass it.
+    if (isTranscriptSourceArchivePath(requestedPath)) {
+      throw new OperationError(
+        'permission_denied',
+        'Transcript source archive objects cannot be uploaded.',
+      );
+    }
+    if (ctx.dryRun) return { dry_run: true, action: 'file_upload', path: requestedPath };
 
-    const { readFileSync, statSync } = await import('fs');
+    const {
+      closeSync,
+      constants,
+      fstatSync,
+      openSync,
+      readFileSync,
+      statSync,
+    } = await import('fs');
     const { basename, extname } = await import('path');
     const { createHash } = await import('crypto');
 
-    const filePath = p.path as string;
     const pageSlug = (p.page_slug as string) || null;
 
     // Fix 1 / B5 / H5 / M4: validate path, slug, filename before any filesystem read.
@@ -66,13 +84,70 @@ const file_upload: Operation = {
     // can upload from anywhere on the filesystem (loose) — the user owns the machine.
     // Default is strict when ctx.remote is undefined (defense-in-depth).
     const strict = ctx.remote !== false;
-    validateUploadPath(filePath, process.cwd(), strict);
+    const filePath = validateUploadPath(requestedPath, process.cwd(), strict);
+    if (isTranscriptSourceArchivePath(filePath)) {
+      throw new OperationError(
+        'permission_denied',
+        'Transcript source archive objects cannot be uploaded.',
+      );
+    }
     if (pageSlug) validatePageSlug(pageSlug);
     const filename = basename(filePath);
     validateFilename(filename);
 
-    const stat = statSync(filePath);
-    const content = readFileSync(filePath);
+    // Bind all later work to one no-follow descriptor. The path validator's
+    // realpath/lstat checks and a separate stat/read left a swap window where
+    // a parent directory could be redirected after confinement was checked.
+    // Re-resolve while the fd is open, compare identity, then read that same
+    // fd. Reject hard links so an archive object cannot be surfaced through
+    // an innocuous-looking second name.
+    const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    let fd: number | undefined;
+    let stat: ReturnType<typeof fstatSync>;
+    let content: Buffer;
+    try {
+      fd = openSync(filePath, constants.O_RDONLY | noFollow);
+      const before = fstatSync(fd);
+      if (!before.isFile()) {
+        throw new OperationError('invalid_params', `Upload path is not a regular file: ${requestedPath}`);
+      }
+      if (before.nlink !== 1) {
+        throw new OperationError('invalid_params', `Hard-linked files are not allowed for upload: ${requestedPath}`);
+      }
+
+      const confirmedPath = validateUploadPath(filePath, process.cwd(), strict);
+      if (confirmedPath !== filePath || isTranscriptSourceArchivePath(confirmedPath)) {
+        throw new OperationError(
+          'permission_denied',
+          'Upload path changed during validation or resolves into the transcript source archive.',
+        );
+      }
+      const pathStat = statSync(confirmedPath);
+      if (pathStat.dev !== before.dev || pathStat.ino !== before.ino) {
+        throw new OperationError('invalid_params', `Upload path changed during validation: ${requestedPath}`);
+      }
+
+      content = readFileSync(fd);
+      const after = fstatSync(fd);
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.mtimeMs !== after.mtimeMs ||
+        content.length !== after.size
+      ) {
+        throw new OperationError('invalid_params', `Upload file changed while it was being read: ${requestedPath}`);
+      }
+      stat = after;
+    } catch (err) {
+      if (err instanceof OperationError) throw err;
+      throw new OperationError(
+        'invalid_params',
+        `Cannot safely read upload path: ${requestedPath}`,
+      );
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
     const hash = createHash('sha256').update(content).digest('hex');
     const storagePath = pageSlug ? `${pageSlug}/${filename}` : `unsorted/${hash.slice(0, 8)}-${filename}`;
 

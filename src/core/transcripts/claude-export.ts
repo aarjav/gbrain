@@ -31,7 +31,9 @@ export const CLAUDE_EXPORT_SPEC_TARGET: HostSpecTarget = {
   ],
   note:
     'Top level: ARRAY of conversations {uuid, name, created_at ISO, ' +
-    'chat_messages:[{uuid, text, sender, created_at}]}. sender "human" maps ' +
+    'chat_messages:[{uuid, text and/or content blocks, sender, created_at}]}. ' +
+    'Searchable text merges complementary flat/block representations and ' +
+    'exact-deduplicates cross-representation copies. sender "human" maps ' +
     'to user; "assistant" stays. Empty-text messages are skipped. Monolithic ' +
     'JSON: over-cap files are REJECTED, never truncated.',
 };
@@ -39,6 +41,15 @@ export const CLAUDE_EXPORT_SPEC_TARGET: HostSpecTarget = {
 export const claudeExportAdapter: TranscriptAdapter = {
   format: 'claude-export',
   specTarget: CLAUDE_EXPORT_SPEC_TARGET,
+  declaredTransformations: [
+    'user_and_assistant_text_only',
+    'other_roles_and_non_text_records_omitted',
+    'content_text_blocks_joined_with_newlines',
+    'flat_text_and_content_text_blocks_merged',
+    'exact_cross_representation_text_duplicates_omitted',
+    'non_text_content_blocks_omitted',
+    'text_whitespace_trimmed',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.json')) return false;
@@ -49,6 +60,7 @@ export const claudeExportAdapter: TranscriptAdapter = {
   },
 
   async *parse(path: string, opts: ParseSessionsOpts = {}): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const { data, bytes: size } = loadExportConversations(path, {
       maxBytes: opts.maxBytes,
       label: 'claude',
@@ -66,7 +78,7 @@ export const claudeExportAdapter: TranscriptAdapter = {
         const r = row as Record<string, unknown>;
         const role = r.sender === 'human' ? 'user' : r.sender === 'assistant' ? 'assistant' : null;
         if (!role) continue;
-        const text = typeof r.text === 'string' ? r.text.trim() : '';
+        const text = claudeMessageText(r);
         if (!text) continue;
         messages.push({
           role,
@@ -93,7 +105,7 @@ export const claudeExportAdapter: TranscriptAdapter = {
           raw: {
             conversation_uuid: sessionId,
             name: typeof c.name === 'string' ? c.name : null,
-            source_path: path,
+            source_path: sourcePath,
           },
         },
         messages,
@@ -109,3 +121,28 @@ export const claudeExportAdapter: TranscriptAdapter = {
     };
   },
 };
+
+/**
+ * Project one Claude message into searchable text without mutating the raw
+ * source object. Official exports commonly use `text`; the live API can also
+ * carry typed `content` blocks, sometimes alongside a flat representation.
+ * Preserve complementary text and omit only exact cross-representation copies;
+ * repetitions inside the ordered block list remain evidence.
+ */
+function claudeMessageText(row: Record<string, unknown>): string {
+  const flat = typeof row.text === 'string' ? row.text.trim() : '';
+  const blocks = Array.isArray(row.content)
+    ? row.content
+        .filter((block): block is Record<string, unknown> =>
+          typeof block === 'object' && block !== null,
+        )
+        .filter((block) => block.type === 'text' && typeof block.text === 'string')
+        .map((block) => (block.text as string).trim())
+        .filter(Boolean)
+    : [];
+  const blockProjection = blocks.join('\n');
+  if (!blockProjection) return flat;
+  if (!flat) return blockProjection;
+  if (flat === blockProjection || blocks.includes(flat)) return blockProjection;
+  return `${flat}\n${blockProjection}`;
+}

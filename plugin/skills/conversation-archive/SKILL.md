@@ -3,10 +3,11 @@ name: conversation-archive
 version: 1.0.0
 description: >
   Import AI-assistant chat exports (ChatGPT, Claude, Perplexity) and agent
-  session transcripts into the brain as one dated page per conversation under
-  conversations/, validate each page against the native conversation parser,
-  extract facts via the native conversation-facts flow, and keep the archive
-  gap-free with a detect-and-backfill loop. Then answer archive questions:
+  session transcripts into the brain as one or more dated part pages per
+  conversation under conversations/, validate each page against the native
+  conversation parser, extract facts via the native conversation-facts flow,
+  and keep the archive gap-free with a detect-and-backfill loop. Then answer
+  archive questions:
   "when did I first discuss X", trace how an idea evolved across past
   conversations, pull a specific thread.
 triggers:
@@ -72,23 +73,76 @@ procedure whenever the source is one of those six formats:
 gbrain transcripts ingest ~/Downloads/conversations.json   # unzip first
 gbrain transcripts ingest                                  # discover harness logs
 gbrain transcripts ingest --max-bytes 4gb <store>          # oversized store (omit = per-format caps)
+gbrain transcripts ingest --archive-source <export>        # opt-in byte-exact local source snapshot
 gbrain transcripts status                                  # found vs imported gaps
 ```
 
 `--max-bytes` note: the cap is part of the `--since last` checkpoint
 fingerprint — running with a different cap (or dropping it) starts a fresh
 watermark scope, so a capped run's skipped tail is never mistaken for
-already-scanned.
+already-scanned. With `--archive-source`, the explicit cap also bounds the raw
+snapshot (otherwise archival has its own 512 MiB safety ceiling).
 
 Native-vs-manual delta to know: the native lane redacts SECRETS (key
 patterns) plus your `~/.gbrain/harvest-private-patterns.txt` regexes and
 counts agent-directed imperatives into frontmatter, but broad PII detection
 (names, phones, addresses) remains YOUR review pass — the manual procedure's
-human scrub step still applies to sensitive corpora. Two more deltas: the
-native lane caps each message at ~4K characters in the page body (readable
-archive, not verbatim — the session file named in `source_uri` stays the
-verbatim record), and tool/thinking traffic appears only as one-line
-placeholders. Providers without a native adapter (e.g. Perplexity) keep
+human scrub step still applies to sensitive corpora. Native v2 preserves ALL
+post-redaction parsed message text in searchable parts; oversized individual
+messages are segmented instead of silently capped. It also stamps every
+adapter's omissions/rewrites in `transcript_import.declared_transformations`:
+tool/thinking traffic may still be placeholders or omitted, ChatGPT keeps one
+selected branch, and text is sanitized/redacted before indexing. The page is
+therefore a **complete declared projection**, not a byte-verbatim provider log.
+`transcript_import.source_file_read` separately reports `complete_file` versus
+`bounded_head_tail`, and `source_file_read_complete` is false when a bounded
+Codex read was truncated. That field claims only source-file read coverage, not
+that every record parsed or no malformed line was skipped.
+`complete_projection: true` still means every adapter-emitted post-redaction
+character survived; it does not overclaim that every source byte was read.
+
+`message_segment_schema: 2` keeps timestamp provenance beside each segment:
+the exact adapter `source_timestamp` (or null), the canonical full-precision UTC
+`effective_timestamp`, and `timestamp_source` (`message`, `session_start`, or
+`previous_message`). The readable page anchor is normalized to UTC-minute
+precision. A missing leading message time uses a real session start, a later
+missing time carries the previous message time, and a session with neither is
+refused; both transformations are explicitly declared rather than hidden.
+
+For byte-exact input preservation, explicitly pass `--archive-source` (or set
+`transcripts.archive_source=true`). Gbrain stores a content-addressed snapshot
+under its private host archive with 0700 directories and 0600 files. Searchable
+page `source_archive` frontmatter keeps only stable
+status/version/semantics plus an opaque durable receipt key—never the
+object SHA-256, byte count, private archive-object path, or raw bytes. Digest and
+size stay in the private receipt and local per-file CLI outcome, so a new
+multi-conversation export revision does not churn an unchanged session's page
+solely because a sibling changed. Existing transcript provenance remains
+subject to its normal redaction and visibility rules. The archived object itself
+is what the adapter parses, and the private receipt binds that exact object to
+the logical input/session. Before parsing, gbrain commits an opaque file receipt
+so a zero-session, drifted, or parse-failing input remains attributable. Each
+emitted conversation gets its own opaque receipt; receipt revision filenames
+include the projection version and object digest while the logical receipt key
+remains stable across projection upgrades. Raw snapshot bytes never enter git,
+pages, chunks, embeddings, facts, generic `raw_data`, or MCP. This archive is
+deliberately not an LLM read surface; LLM work uses the complete redacted pages
+through normal search/query/get-page.
+
+Crash cleanup is bounded and next-use-only: a later archive operation reaps only
+strictly named staging temp files older than 24 hours, preserving fresh files
+that may belong to a concurrent run. There is no background archive-retention
+job.
+
+These file modes and gbrain's archive-path guards are not a security boundary
+against an adversarial process running with arbitrary filesystem/shell access as
+the same OS user. Isolate untrusted agents under another account, container, or
+sandbox that cannot access `GBRAIN_HOME`; full-disk encryption protects at rest,
+not from a running same-user process. “Immutable” receipts mean gbrain never
+overwrites a revision, not that the host filesystem is tamper-proof.
+
+Checkpoint or stop Hermes before archiving if either SQLite `-wal`/`-shm`
+sidecar is present. Providers without a native adapter (e.g. Perplexity) keep
 using the manual conversion below.
 
 ## Where Conversations Live
@@ -100,9 +154,10 @@ conversations/perplexity/YYYY-MM-DD-<slug>.md   — Perplexity threads
 conversations/sessions/YYYY-MM-DD-<slug>.md     — agent session transcripts
 ```
 
-One page per conversation. Date-prefixed slugs make origin tracing sortable
-and feed the recency ranking; the frontmatter `date:` drives the page's
-`effective_date` (used by `--since`/`--until` filters).
+Native imports use one or more deterministic part pages per conversation;
+manual conversions normally use one page. Date-prefixed slugs make origin
+tracing sortable and feed the recency ranking; the frontmatter `date:` drives
+the page's `effective_date` (used by `--since`/`--until` filters).
 
 **Slug collisions are real — disambiguate deterministically.** Untitled threads
 share a title ("New chat"), and several conversations can land on the same day,
@@ -181,8 +236,10 @@ Rules that make the page machine-readable, not just human-readable:
   `**Speaker** (YYYY-MM-DD H:MM AM): text` (the `imessage-slack` pattern,
   inline dates). Run `gbrain conversation-parser list-builtins` to see every
   supported line shape.
-- Transcript text is verbatim. The user's exact words are the signal —
-  no paraphrase, no cleanup, no summarization in the transcript body.
+- Manual-conversion transcript text preserves the post-redaction wording.
+  The user's exact words are the signal — no paraphrase, cleanup, or
+  summarization in the transcript body. Native adapters separately declare
+  any provider-record omissions and transformations in frontmatter.
 - Person/company-shaped names inside YOUR examples and reports stay generic
   (`alice-example`, `acme-example`); the imported transcript itself is the
   user's private content and stays exact.
@@ -276,9 +333,10 @@ this skill exists; say so when proposing it.
 
 ## Session Transcripts (agent harness)
 
-The same pipeline archives the agent's own session logs: one page per session
-(or per day) under `conversations/sessions/`, same frontmatter, same message
-format, same three invariants. Filter before writing:
+The same pipeline archives the agent's own session logs: one or more page parts
+per logical session (or per day for a manual aggregation) under
+`conversations/sessions/`, with the same frontmatter, message format, and three
+invariants. Filter before writing:
 
 - Sub-agent sessions and cron-triggered runs
 - System messages, heartbeats, bootstrap prompts
@@ -388,34 +446,47 @@ Evolution:
   answers when/how an idea appeared within the conversation corpus
   specifically; hand findings to concept-synthesis for cross-corpus work.
 - **[signal-detector](../signal-detector/SKILL.md)** — real-time per-message
-  entity/signal capture during live conversation. The archive is the bulk
-  persistence layer: it keeps EVERYTHING, not just detected signals.
+  entity/signal capture during live conversation. This archive is the bulk
+  persistence layer: searchable pages keep every parsed post-redaction message,
+  not just detected signals; an opt-in source snapshot additionally keeps every
+  input byte.
 
 ## Contract
 
 This skill guarantees:
 
-- Imported conversations land as one page per conversation under
-  `conversations/<provider>/YYYY-MM-DD-<slug>.md` with `type: conversation`,
-  a `date:` frontmatter field, and a verbatim transcript in a
-  parser-recognized message format.
-- Every conversation is scanned for secret-shaped strings and PII before its
-  page is written; matches are redacted to labeled placeholders and counted in
-  the import receipt (untrusted-content convention).
+- Imported conversations land as one or more deterministic part pages under
+  `conversations/<provider>/`: a base `YYYY-MM-DD-<slug>.md` plus `-pN`
+  continuation slugs when needed. Every part has `type: conversation`, a
+  `date:` frontmatter field, and a parser-recognized complete declared
+  projection. Native pages preserve all parsed post-redaction message text;
+  they do not claim byte-verbatim provider fidelity. Source-read coverage is
+  explicit, so a bounded/truncated input read is never labeled a complete file
+  read. Segment-schema v2 preserves source/effective timestamp provenance even
+  though readable anchors normalize to UTC-minute precision.
+- Native imports scan every conversation for secret-shaped strings and the
+  operator's configured private patterns before a page is written; matches are
+  redacted to labeled placeholders and counted. Broad PII remains an explicit
+  human review pass. Manual conversion applies that review before writing
+  (untrusted-content convention).
 - Colliding slugs (untitled/same-day threads) are disambiguated with a short
   stable thread hash and check-before-write, never overwritten.
-- Every import run validates a sample via `gbrain conversation-parser scan`
-  before bulk conversion, and reports parser results in the import receipt.
+- In the manual conversion workflow, this skill validates a sample via
+  `gbrain conversation-parser scan` before bulk conversion and reports parser
+  results in its import receipt. Native `transcripts ingest` performs its own
+  adapter/parser validation rather than invoking that separate scan command.
 - Fact extraction goes through the native `gbrain extract-conversation-facts`
   flow (cost-capped, resumable) — never a hand-rolled extractor.
-- Every import or scheduled archive run performs the gap diff (source vs
-  archive) over a trailing window and backfills the difference; completion is
-  claimed only after a clean second pass.
+- This skill's manual and scheduled workflows perform the gap diff (source vs
+  archive) over a trailing window and backfill the difference; completion is
+  claimed only after a clean second pass. A standalone native ingest does not
+  imply that this separate status/gap check ran.
 - The three invariants hold in any archiver built from this skill: cadence
   outruns eviction, gaps are detected and healed, write-path equals
   commit-path.
-- Tracing answers cite dated slugs and verbatim quotes; negative answers
-  ("never discussed") come only after synonym retries and a facts-arm check.
+- Tracing answers cite dated slugs and exact quotes from the stored redacted
+  projection; negative answers ("never discussed") come only after synonym
+  retries and a facts-arm check.
 - Output written under the directories listed in `writes_to:`.
 - Privacy contract preserved: no real names in examples or reports, no
   fork-specific filesystem path literals, no upstream-fork references.

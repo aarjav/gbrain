@@ -52,6 +52,31 @@ describe('ConnectorClient', () => {
     expect(r.ok).toBe(true);
   });
 
+  test('401 refresh receives the request cancellation signal', async () => {
+    const ac = new AbortController();
+    let refreshSignal: AbortSignal | undefined;
+    const client = new ConnectorClient({
+      baseUrl: 'https://chatgpt.com',
+      headers: async () => ({}),
+      refresh: async (signal) => {
+        refreshSignal = signal;
+        ac.abort('lock-lost');
+        throw new DOMException('Aborted', 'AbortError');
+      },
+      sleep: () => Promise.resolve(),
+      fetchImpl: async () =>
+        new Response('{"error":"expired"}', {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+
+    await expect(client.fetchJSON('/x', { signal: ac.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(refreshSignal).toBe(ac.signal);
+  });
+
   test('401 that persists after refresh → ConnectorAuthError', async () => {
     const { ConnectorAuthError } = await import('../src/core/connectors/client.ts');
     const client = new ConnectorClient({

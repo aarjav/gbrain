@@ -10,7 +10,9 @@
 
 import type { BrainEngine } from '../engine.ts';
 import type { Operation } from './contract.ts';
+import { OperationError } from './contract.ts';
 import { resolveRequestedScope } from './context.ts';
+import { isTranscriptSourceArchivePath } from '../transcripts/source-archive.ts';
 
 // --- v0.36 Phase 2: search_by_image (image-as-query) ---
 
@@ -41,6 +43,16 @@ const search_by_image: Operation = {
     const imageMime = (p.image_mime as string) || undefined;
     const queryRefinement = p.query as string | undefined;
     const sourceIdParam = typeof p.source_id === 'string' ? p.source_id : undefined;
+
+    // Byte-exact transcript evidence is never an LLM/provider input surface.
+    // Apply to trusted local callers too: otherwise a stdio agent could send
+    // an archived image object to the external embedding provider.
+    if (imagePath && isTranscriptSourceArchivePath(imagePath)) {
+      throw new OperationError(
+        'permission_denied',
+        'Transcript source archive objects cannot be used as image queries.',
+      );
+    }
 
     // D18 P0 — remote callers cannot pass image_path. Rejecting at handler
     // entry, before any file I/O fires. validateParams catches it too at the

@@ -16,6 +16,7 @@
  */
 
 import type { BrainEngine } from '../core/engine.ts';
+import { isConfigTruthy } from '../core/config.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import type { TranscriptFormat } from '../core/transcripts/types.ts';
 import { runTranscriptsIngest, type TranscriptsIngestResult } from '../core/transcripts/ingest.ts';
@@ -69,6 +70,8 @@ interface IngestCliOpts {
   maxCostUsd?: number;
   /** gbrain#4149: explicit per-format byte-cap override; undefined = adapter-native defaults. */
   maxBytes?: number;
+  /** Explicit CLI override; undefined defers to transcripts.archive_source. */
+  archiveSource?: boolean;
   embed?: boolean;
   all?: boolean;
   json?: boolean;
@@ -88,6 +91,7 @@ export function ingestCheckpointFingerprintInput(args: {
   format: string;
   version: string | number;
   maxBytes?: number;
+  archiveSource?: boolean;
 }): Record<string, string | number | string[]> {
   return {
     sourceId: args.sourceId,
@@ -100,6 +104,9 @@ export function ingestCheckpointFingerprintInput(args: {
     // rescan. Omitting the key keeps the default path on the legacy
     // fingerprint; every explicit cap still gets its own scope.
     ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
+    // Archival cannot inherit a compact-import watermark: a full source
+    // rescan is needed to snapshot files prior runs legitimately skipped.
+    ...(args.archiveSource === true ? { archiveSource: 'on' } : {}),
   };
 }
 
@@ -113,6 +120,8 @@ export function parseIngestArgs(args: string[]): IngestCliOpts | { help: true } 
     if (a === '--dry-run') { opts.dryRun = true; continue; }
     if (a === '--embed') { opts.embed = true; continue; }
     if (a === '--facts') { opts.facts = true; continue; }
+    if (a === '--archive-source') { opts.archiveSource = true; continue; }
+    if (a === '--no-archive-source') { opts.archiveSource = false; continue; }
     if (a === '--all') { opts.all = true; continue; }
     if (a === '--include-self') { opts.includeSelf = true; continue; }
     if (a === '--format') {
@@ -187,9 +196,10 @@ const HELP = `Usage:
   gbrain transcripts recent [options]
 
 ingest — import dead session logs and chat exports as conversation pages
-(readable text-turn archive: user/assistant text only, secrets redacted,
-long sessions split into searchable parts). Re-runs are free (content-hash
-skip). Embedding is OFF by default; run the embed backfill later or opt in.
+(complete parsed text-turn projection: secrets redacted, adapter omissions
+declared, oversized messages split without text loss). Re-runs are free
+(content-hash skip). Embedding is OFF by default; run the embed backfill
+later or opt in.
 
   --all             Import every session log discovered under the harness
                     roots (claude/codex/openclaw projects + the hermes store)
@@ -204,16 +214,26 @@ skip). Embedding is OFF by default; run the embed backfill later or opt in.
                     resumes from the previous clean run
   --source-id S     Target source (default: the canonical 6-tier resolution)
   --embed           Embed pages at import (default: defer to embed backfill)
+  --archive-source  Also preserve each exact input file in the private,
+                    content-addressed host archive (0700 dirs / 0600 files).
+                    Raw objects never enter pages, embeddings, facts, git,
+                    generic raw-data reads, or MCP. Default is off unless
+                    config transcripts.archive_source is true
+  --no-archive-source
+                    Disable source archival for this run, overriding config
   --facts           Extract facts from imported pages (budget-capped)
   --max-cost-usd F  Facts budget cap (default 5)
   --max-bytes N     Override the per-format file/store byte caps (e.g. 4gb
                     for a multi-GB hermes store). Omit to keep each
-                    format's native safety default. Changing it starts a
+                    format's native safety default. With archival, the same
+                    value caps the raw snapshot (default archive cap: 512mb).
+                    Changing it starts a
                     fresh --since last scope (caps are part of the
                     checkpoint fingerprint). Adapters differ over budget:
                     codex degrades to a bounded head+tail read, while
                     claude-code, openclaw and hermes reject the file
-                    outright — so LOWERING this can drop those formats
+                    outright. With --archive-source, an over-cap input fails
+                    before any adapter read — so LOWERING this can drop work
   --json            Machine-readable result
   --quiet           Suppress the human summary
 
@@ -292,6 +312,13 @@ export function fmtSummary(r: TranscriptsIngestResult): string {
   );
   if (r.redactions > 0) lines.push(`redactions: ${r.redactions} secrets/patterns redacted before write`);
   if (r.imperatives > 0) lines.push(`flagged: ${r.imperatives} agent-directed imperative(s) noted in frontmatter`);
+  const archiveCount = r.sourceArchives.stored + r.sourceArchives.existing;
+  if (archiveCount > 0 || r.sourceArchives.planned > 0) {
+    lines.push(
+      `source archive: ${r.sourceArchives.stored} stored, ${r.sourceArchives.existing} already present` +
+        (r.sourceArchives.planned ? `, ${r.sourceArchives.planned} planned (dry run)` : ''),
+    );
+  }
   if (r.driftFiles > 0) {
     lines.push(
       `DRIFT WARNING: ${r.driftFiles} file(s) parsed to zero sessions — the host ` +
@@ -386,6 +413,11 @@ async function runIngest(engine: BrainEngine, args: string[]): Promise<void> {
     return;
   }
 
+  // Source snapshots are opt-in. The paired negative flag lets an operator
+  // temporarily override a standing config without editing it.
+  const archiveSource =
+    parsed.archiveSource ?? isConfigTruthy(await engine.getConfig('transcripts.archive_source'));
+
   // Active pack ONCE per command (never per file).
   let activePack: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> } | undefined;
   try {
@@ -422,6 +454,7 @@ async function runIngest(engine: BrainEngine, args: string[]): Promise<void> {
       format: parsed.format ?? 'auto',
       version: TRANSCRIPT_IMPORT_VERSION,
       maxBytes: parsed.maxBytes,
+      archiveSource,
     })),
   };
   let sinceIso = parsed.since;
@@ -454,6 +487,7 @@ async function runIngest(engine: BrainEngine, args: string[]): Promise<void> {
       sinceIso,
       sourceId,
       maxBytes: parsed.maxBytes,
+      archiveSource,
       embed: parsed.embed,
       activePack,
       onFileDone: () => reporter.tick(),

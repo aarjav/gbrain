@@ -118,6 +118,12 @@ function latestLeaf(mapping: Record<string, MappingNode>): string | undefined {
 export const chatgptExportAdapter: TranscriptAdapter = {
   format: 'chatgpt',
   specTarget: CHATGPT_SPEC_TARGET,
+  declaredTransformations: [
+    'selected_conversation_branch_only',
+    'user_and_assistant_string_parts_only',
+    'system_tool_and_multimodal_records_omitted',
+    'text_whitespace_trimmed',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.json')) return false;
@@ -126,6 +132,7 @@ export const chatgptExportAdapter: TranscriptAdapter = {
   },
 
   async *parse(path: string, opts: ParseSessionsOpts = {}): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const { data, bytes: size } = loadExportConversations(path, {
       maxBytes: opts.maxBytes,
       label: 'chatgpt',
@@ -165,7 +172,7 @@ export const chatgptExportAdapter: TranscriptAdapter = {
           raw: {
             conversation_id: sessionId,
             title: typeof c.title === 'string' ? c.title : null,
-            source_path: path,
+            source_path: sourcePath,
           },
         },
         messages,

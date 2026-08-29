@@ -40,6 +40,7 @@ describe('db-lock heartbeat wiring (structural — issue #6 cancellation)', () =
   test('withRefreshingLock aborts a per-tick signal into handle.refresh and guards re-entrancy', () => {
     expect(src).toContain('handle.refresh({ signal: tickAbort.signal })');
     expect(src).toContain('if (refreshTickInFlight) return;');
+    expect(src).toContain('opts.onLockLost?.(stolen)');
     // refresh() forwards the opts to executeRawDirect as the trailing arg.
     expect(src).toMatch(/executeRawDirect<\{ id: string \}>\([\s\S]*?refreshOpts,\s*\)/);
   });

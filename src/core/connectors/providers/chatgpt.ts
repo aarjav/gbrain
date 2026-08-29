@@ -17,6 +17,7 @@
  */
 
 import type { HostSpecTarget } from '../../bootstrap/host-specs.ts';
+import { throwIfAborted } from '../../abort-check.ts';
 import type { ConnectorClient, ConnectorFetch } from '../client.ts';
 import type {
   ChatHistoryProvider,
@@ -159,11 +160,17 @@ export const chatgptProvider: ChatHistoryProvider = {
     return h;
   },
 
-  async refreshAccessToken(cred: ConnectorCredential, fetchImpl: ConnectorFetch): Promise<boolean> {
+  async refreshAccessToken(
+    cred: ConnectorCredential,
+    fetchImpl: ConnectorFetch,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (!cred.cookie) return false; // nothing durable to re-mint from
+    throwIfAborted(signal, 'chatgpt credential refresh');
     try {
       const res = await fetchImpl(`${CHATGPT_BASE_URL}/api/auth/session`, {
         headers: { cookie: cred.cookie, accept: 'application/json' },
+        signal,
       });
       if (!res.ok) return false;
       const body = (await res.json()) as SessionResponse;
@@ -175,6 +182,7 @@ export const chatgptProvider: ChatHistoryProvider = {
       }
       return true;
     } catch {
+      throwIfAborted(signal, 'chatgpt credential refresh');
       return false;
     }
   },

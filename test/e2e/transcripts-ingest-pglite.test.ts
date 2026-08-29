@@ -10,10 +10,22 @@
  * R3/R4: engine in beforeAll, disconnect in afterAll; state reset per test.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { importFromContent } from '../../src/core/import-file.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { runTranscriptsIngest } from '../../src/core/transcripts/ingest.ts';
 import { runIngestFacts } from '../../src/core/transcripts/ingest-facts.ts';
@@ -23,8 +35,10 @@ import {
   indexImportedSessions,
 } from '../../src/core/transcripts/discover.ts';
 import type { HarnessRoot } from '../../src/core/transcripts/detect.ts';
-import { MESSAGE_CHAR_CAP } from '../../src/core/transcripts/render.ts';
 import { buildTranscriptSlug } from '../../src/core/transcripts/types.ts';
+import type { ParsedSession, TranscriptAdapter } from '../../src/core/transcripts/types.ts';
+import { codexAdapter } from '../../src/core/transcripts/codex.ts';
+import { redactSession, renderSessionParts } from '../../src/core/transcripts/render.ts';
 import { buildHermesFixture } from '../fixtures/transcripts/hermes-fixture-builder.ts';
 
 const CODEX_SLUG = buildTranscriptSlug('codex', '2026-08-02T09:00:00.000Z', {
@@ -81,6 +95,7 @@ afterEach(() => {
 });
 
 const NO_PATTERNS = { userPatternsPath: '/nonexistent-patterns.txt' };
+const LEGACY_MESSAGE_CHAR_CAP = 4000;
 
 // Synthetic AWS-shaped token, built at runtime so the literal never lands in
 // committed bytes (the pre-push credential guard would flag it — correctly).
@@ -95,7 +110,7 @@ function writeBigAgentSession(dir: string, id: string, messageCount: number): st
   const lines: string[] = [
     JSON.stringify({ type: 'session', version: 3, id, timestamp: '2026-08-10T08:00:00.000Z', cwd: '/tmp' }),
   ];
-  const filler = 'lorem widget fact '.repeat(Math.ceil((MESSAGE_CHAR_CAP - 100) / 18));
+  const filler = 'lorem widget fact '.repeat(Math.ceil((LEGACY_MESSAGE_CHAR_CAP - 100) / 18));
   for (let i = 0; i < messageCount; i++) {
     lines.push(
       JSON.stringify({
@@ -195,6 +210,13 @@ describe('--max-bytes reaches the adapters', () => {
     expect(page).not.toBeNull();
     expect(page!.compiled_truth).toContain('NEWEST_TURN_SURVIVES');
     expect(page!.compiled_truth).not.toContain('MIDDLE_TURN_MUST_BE_DROPPED');
+    const fm = page!.frontmatter as Record<string, any>;
+    expect(fm.transcript_import.source_file_read_complete).toBe(false);
+    expect(fm.transcript_import.source_file_read).toMatchObject({
+      mode: 'bounded_head_tail',
+      truncated: true,
+      bytes_read: 64 * 1024,
+    });
   });
 
   // A truncated read leaves seam partials in skippedLines, which freezes the
@@ -225,12 +247,116 @@ describe('--max-bytes reaches the adapters', () => {
 
 describe('dry-run', () => {
   test('writes NOTHING — no pages, no raw data — and never advances watermarks', async () => {
-    const r = await runTranscriptsIngest(engine, baseOpts([CODEX_FIXTURE], { dryRun: true }));
+    const archiveRoot = join(tmp, 'archive-must-not-exist');
+    const r = await runTranscriptsIngest(
+      engine,
+      baseOpts([CODEX_FIXTURE], { dryRun: true, archiveSource: true, archiveRoot }),
+    );
     expect(r.pages.planned).toBe(1);
     expect(r.pages.imported).toBe(0);
+    expect(r.sourceArchives.planned).toBe(1);
+    expect(existsSync(archiveRoot)).toBe(false);
     expect(r.cleanScan).toBe(false); // dry-runs must not advance the watermark
     const pages = await engine.listPages({ type: 'conversation', sourceId: 'default', limit: 10 });
     expect(pages).toHaveLength(0);
+  });
+});
+
+describe('byte-exact source archive binding', () => {
+  test('parses the immutable archived revision even when the live source changes', async () => {
+    const source = join(tmp, 'mutable-rollout.jsonl');
+    const archiveRoot = join(tmp, 'source-archive');
+    writeFileSync(source, 'REVISION_A_FROM_ARCHIVE');
+    let parsedPath = '';
+
+    const mutatingAdapter: TranscriptAdapter = {
+      ...codexAdapter,
+      detect: () => true,
+      async *parse(path, opts) {
+        parsedPath = path;
+        // Simulate an active log changing in the gap that used to exist
+        // between archival and adapter open.
+        writeFileSync(source, 'REVISION_B_FROM_LIVE_PATH');
+        const text = readFileSync(path, 'utf8');
+        yield {
+          meta: {
+            harness: 'codex',
+            sessionId: 'archive-revision-binding',
+            startedAt: '2026-08-20T10:00:00.000Z',
+            raw: { source_path: path, logical_source_path: opts?.sourcePath ?? null },
+          },
+          messages: [
+            {
+              role: 'user',
+              timestamp: '2026-08-20T10:00:00.000Z',
+              text,
+            },
+          ],
+        };
+        return {
+          bytesRead: Buffer.byteLength(text),
+          skippedLines: 0,
+          truncated: false,
+          sessions: 1,
+        };
+      },
+    };
+
+    const result = await runTranscriptsIngest(
+      engine,
+      baseOpts([source], {
+        archiveSource: true,
+        archiveRoot,
+        adapters: [mutatingAdapter],
+      }),
+    );
+    expect(result.erroredFiles).toBe(0);
+    expect(parsedPath).not.toBe(source);
+    expect(parsedPath.startsWith(archiveRoot)).toBe(true);
+
+    const slug = buildTranscriptSlug('codex', '2026-08-20T10:00:00.000Z', {
+      sessionId: 'archive-revision-binding',
+    });
+    const page = await engine.getPage(slug, { sourceId: 'default' });
+    expect(page?.compiled_truth).toContain('REVISION_A_FROM_ARCHIVE');
+    expect(page?.compiled_truth).not.toContain('REVISION_B_FROM_LIVE_PATH');
+    expect(JSON.stringify(page)).not.toContain(parsedPath);
+
+    const raw = await engine.getRawData(slug, undefined, { sourceId: 'default' });
+    expect(raw[0]?.data).toMatchObject({
+      source_path: source,
+      logical_source_path: source,
+    });
+    expect(JSON.stringify(raw)).not.toContain(parsedPath);
+
+    const receipt = result.files[0]?.sourceArchive;
+    expect(receipt?.sha256).toBeDefined();
+    expect(readFileSync(parsedPath, 'utf8')).toBe('REVISION_A_FROM_ARCHIVE');
+  });
+
+  test('refuses a Hermes single-file receipt while WAL/SHM sidecars are live', async () => {
+    const dbPath = buildHermesFixture(tmp);
+    const db = new Database(dbPath);
+    const archiveRoot = join(tmp, 'hermes-archive-must-not-exist');
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+      db.exec(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('hermes-fixture-1', 'assistant', 'WAL_ONLY_MESSAGE', 1785916815)",
+      );
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+
+      const result = await runTranscriptsIngest(
+        engine,
+        baseOpts([dbPath], { archiveSource: true, archiveRoot }),
+      );
+      expect(result.erroredFiles).toBe(1);
+      expect(result.cleanScan).toBe(false);
+      expect(result.files[0]?.error).toContain('WAL/SHM sidecars');
+      expect(result.pages.imported).toBe(0);
+      expect(existsSync(archiveRoot)).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -243,6 +369,279 @@ describe('idempotency', () => {
     expect(r2.pages.skipped).toBe(2);
     // The facts lane must see hash-skipped slugs too (CX14).
     expect(r2.slugsTouched.sort()).toEqual(r1.slugsTouched.sort());
+  });
+
+  test('an unrelated session change in one archived export does not churn unchanged pages', async () => {
+    const source = join(tmp, 'two-conversations.json');
+    const makeConversation = (uuid: string, text: string) => ({
+      uuid,
+      name: `Conversation ${uuid}`,
+      created_at: '2026-08-07T12:00:00.000Z',
+      chat_messages: [{
+        uuid: `${uuid}-m1`,
+        sender: 'human',
+        created_at: '2026-08-07T12:00:05.123Z',
+        text,
+      }],
+    });
+    const conversations = [
+      makeConversation('stable-session', 'unchanged evidence'),
+      makeConversation('changing-session', 'revision one'),
+    ];
+    writeFileSync(source, JSON.stringify(conversations));
+    const archiveRoot = join(tmp, 'multi-session-archive');
+    const first = await runTranscriptsIngest(
+      engine,
+      baseOpts([source], { archiveSource: true, archiveRoot, format: 'claude-export' }),
+    );
+    expect(first.pages.imported).toBe(2);
+
+    conversations[1] = makeConversation('changing-session', 'revision two');
+    writeFileSync(source, JSON.stringify(conversations));
+    const second = await runTranscriptsIngest(
+      engine,
+      baseOpts([source], { archiveSource: true, archiveRoot, format: 'claude-export' }),
+    );
+    expect(second.pages.imported).toBe(1);
+    expect(second.pages.skipped).toBe(1);
+  });
+
+  test('changed title/redaction updates the existing slug and keeps 1→2 growth in one family', async () => {
+    const source = join(tmp, 'mutable-title.json');
+    const patternsPath = join(tmp, 'private-patterns.txt');
+    writeFileSync(source, '{}');
+    writeFileSync(patternsPath, '');
+    let expanded = false;
+    const mutableAdapter: TranscriptAdapter = {
+      ...codexAdapter,
+      detect: () => true,
+      async *parse(path) {
+        const text = expanded
+          ? `Alice private body ${'searchable growth '.repeat(1200)}`
+          : 'initial short body';
+        yield {
+          meta: {
+            harness: 'chatgpt',
+            sessionId: 'mutable-title-session',
+            startedAt: '2026-08-07T12:00:00.000Z',
+            title: 'Alice planning',
+            raw: { source_path: path },
+          },
+          messages: [{
+            role: 'user',
+            timestamp: '2026-08-07T12:00:05.000Z',
+            text,
+          }],
+        };
+        return {
+          bytesRead: 2,
+          skippedLines: 0,
+          truncated: false,
+          sessions: 1,
+        };
+      },
+    };
+
+    await engine.setConfig('content_sanity.bytes_block', String(16 * 1024));
+    try {
+      const first = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(first.pages.imported).toBe(1);
+      const oldBase = buildTranscriptSlug('chatgpt', '2026-08-07T12:00:00.000Z', {
+        sessionId: 'mutable-title-session',
+        title: 'Alice planning',
+      });
+      expect(first.slugsTouched).toEqual([oldBase]);
+
+      // A newly-added privacy rule changes the proposed title-derived slug
+      // while the same session also grows from one part to multiple parts.
+      writeFileSync(patternsPath, String.raw`\bAlice\b`);
+      expanded = true;
+      const second = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(second.pages.imported).toBe(2);
+      expect(second.slugsTouched).toEqual([oldBase, `${oldBase}-p2`]);
+      expect(second.files[0].sessions[0].baseSlug).toBe(oldBase);
+
+      const oldPart1 = await engine.getPage(oldBase, { sourceId: 'default' });
+      const oldPart2 = await engine.getPage(`${oldBase}-p2`, { sourceId: 'default' });
+      expect(oldPart1).not.toBeNull();
+      expect(oldPart2).not.toBeNull();
+      expect(oldPart1!.title).not.toContain('Alice');
+      expect(oldPart1!.compiled_truth).not.toContain('Alice');
+      expect(oldPart1!.compiled_truth).toContain('<REDACTED:user-pattern>');
+
+      const proposedBase = buildTranscriptSlug('chatgpt', '2026-08-07T12:00:00.000Z', {
+        sessionId: 'mutable-title-session',
+        title: '<REDACTED:user-pattern> planning',
+      });
+      expect(proposedBase).not.toBe(oldBase);
+      expect(await engine.getPage(proposedBase, { sourceId: 'default' })).toBeNull();
+      expect(await engine.getPage(`${proposedBase}-p2`, { sourceId: 'default' })).toBeNull();
+      expect(await engine.listPages({ type: 'conversation', sourceId: 'default', limit: 10 }))
+        .toHaveLength(2);
+
+      const third = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(third.pages.imported).toBe(0);
+      expect(third.pages.skipped).toBe(2);
+      expect(third.slugsTouched).toEqual([oldBase, `${oldBase}-p2`]);
+    } finally {
+      await engine.unsetConfig('content_sanity.bytes_block');
+    }
+  });
+
+  test('v2 heals a released-v1 split slug family and removes privacy-stale higher parts', async () => {
+    const source = join(tmp, 'legacy-split-family.json');
+    const patternsPath = join(tmp, 'private-patterns.txt');
+    writeFileSync(source, '{}');
+    writeFileSync(patternsPath, '');
+    let expanded = false;
+    const makeSession = (path: string): ParsedSession => ({
+      meta: {
+        harness: 'chatgpt',
+        sessionId: 'legacy-split-session',
+        startedAt: '2026-08-07T12:00:00.000Z',
+        title: 'Alice planning',
+        raw: { source_path: path },
+      },
+      messages: [{
+        role: 'user',
+        timestamp: '2026-08-07T12:00:05.000Z',
+        text: expanded
+          ? `Alice private body ${'searchable growth '.repeat(1200)} private-tail-token`
+          : 'initial short body',
+      }],
+    });
+    const mutableAdapter: TranscriptAdapter = {
+      ...codexAdapter,
+      detect: () => true,
+      async *parse(path) {
+        yield makeSession(path);
+        return {
+          bytesRead: 2,
+          skippedLines: 0,
+          truncated: false,
+          sessions: 1,
+        };
+      },
+    };
+
+    await engine.setConfig('content_sanity.bytes_block', String(16 * 1024));
+    try {
+      const first = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(first.pages.imported).toBe(1);
+      const historicalBase = buildTranscriptSlug('chatgpt', '2026-08-07T12:00:00.000Z', {
+        sessionId: 'legacy-split-session',
+        title: 'Alice planning',
+      });
+
+      // Seed the exact released-v1 failure topology: part 1 remains under its
+      // historical slug after identity dedup, while a newly-created part 2
+      // lands under the title/privacy-derived proposed family.
+      expanded = true;
+      writeFileSync(patternsPath, String.raw`\bAlice\b`);
+      const legacyRendered = renderSessionParts(
+        redactSession(makeSession(source), { userPatternsPath: patternsPath }),
+        { sourcePath: source, contentSanityBlockBytes: 16 * 1024 },
+      );
+      expect(legacyRendered.parts).toHaveLength(2);
+      const misplacedPart2 = legacyRendered.parts[1];
+      expect(misplacedPart2.slug).not.toBe(`${historicalBase}-p2`);
+      const seeded = await importFromContent(
+        engine,
+        misplacedPart2.slug,
+        misplacedPart2.content,
+        {
+          noEmbed: true,
+          sourceId: 'default',
+          source_kind: 'transcript:chatgpt',
+          source_uri: source,
+          ingested_via: 'cli:transcripts-ingest',
+        },
+      );
+      expect(seeded.status).toBe('imported');
+      const seededPage = await engine.getPage(misplacedPart2.slug, { sourceId: 'default' });
+      expect(seededPage!.compiled_truth).toContain('private-tail-token');
+
+      // A later privacy rule must rewrite every part, migrate p2 into the
+      // historical family, and remove the stale searchable predecessor.
+      writeFileSync(patternsPath, `${String.raw`\bAlice\b`}\nprivate-tail-token\n`);
+
+      // An unrelated page at the canonical destination must fail closed
+      // before p1 or the legacy p2 is mutated. Migration may never use a
+      // force-upsert that overwrites an operator-owned page.
+      const canonicalPart2 = `${historicalBase}-p2`;
+      const unrelated = await importFromContent(
+        engine,
+        canonicalPart2,
+        `---\ntype: note\ntitle: Unrelated operator page\nid: unrelated-target\n---\n\nunrelated-target-sentinel\n`,
+        { noEmbed: true, sourceId: 'default' },
+      );
+      expect(unrelated.status).toBe('imported');
+      const blocked = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(blocked.cleanScan).toBe(false);
+      expect(blocked.sessionsErrored).toBe(1);
+      expect(blocked.slugsTouched).toEqual([]);
+      expect((await engine.getPage(canonicalPart2, { sourceId: 'default' }))!.compiled_truth)
+        .toContain('unrelated-target-sentinel');
+      expect((await engine.getPage(misplacedPart2.slug, { sourceId: 'default' }))!.compiled_truth)
+        .toContain('private-tail-token');
+      await engine.deletePage(canonicalPart2, { sourceId: 'default' });
+
+      const healed = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(healed.pages.imported).toBe(2);
+      expect(healed.partsDeleted).toBe(0);
+      expect(healed.slugsTouched).toEqual([historicalBase, canonicalPart2]);
+      expect(await engine.getPage(misplacedPart2.slug, { sourceId: 'default' })).toBeNull();
+      const healedPart1 = await engine.getPage(historicalBase, { sourceId: 'default' });
+      const healedPart2 = await engine.getPage(canonicalPart2, { sourceId: 'default' });
+      expect(healedPart1).not.toBeNull();
+      expect(healedPart2).not.toBeNull();
+      expect(healedPart2!.id).toBe(seededPage!.id);
+      for (const page of [healedPart1!, healedPart2!]) {
+        expect(page.title).not.toContain('Alice');
+        expect(page.compiled_truth).not.toContain('Alice');
+        expect(page.compiled_truth).not.toContain('private-tail-token');
+      }
+      const stable = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(stable.pages.imported).toBe(0);
+      expect(stable.pages.skipped).toBe(2);
+      expect(stable.slugsTouched).toEqual([historicalBase, canonicalPart2]);
+
+      // Identity-based reconciliation must also find the migrated page when
+      // the session later shrinks; a resolved-base slug scan alone is not a
+      // sufficient migration invariant.
+      expanded = false;
+      const shrunk = await runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [mutableAdapter], userPatternsPath: patternsPath }),
+      );
+      expect(shrunk.partsDeleted).toBe(1);
+      expect(await engine.getPage(canonicalPart2, { sourceId: 'default' })).toBeNull();
+      expect(await engine.listPages({ type: 'conversation', sourceId: 'default', limit: 10 }))
+        .toHaveLength(1);
+    } finally {
+      await engine.unsetConfig('content_sanity.bytes_block');
+    }
   });
 });
 
@@ -273,9 +672,140 @@ describe('redaction before write', () => {
     expect(page!.compiled_truth).not.toContain(PLANTED_KEY);
     expect(page!.compiled_truth).toContain('<REDACTED:');
   });
+
+  test('opt-in source archive preserves exact bytes while every searchable surface stays redacted', async () => {
+    const p = join(tmp, 'archived-secret-session.jsonl');
+    const sourceBytes = [
+      JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: 'archived-secret-session-01',
+        timestamp: '2026-08-09T10:00:00.000Z',
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'm-1',
+        timestamp: '2026-08-09T10:00:01.000Z',
+        message: {
+          role: 'user',
+          timestamp: '2026-08-09T10:00:01.000Z',
+          content: [{ type: 'text', text: `archive-only credential ${PLANTED_KEY}` }],
+        },
+      }),
+    ].join('\n') + '\n';
+    writeFileSync(p, sourceBytes);
+    const archiveRoot = join(tmp, 'private-source-archive');
+
+    const r = await runTranscriptsIngest(
+      engine,
+      baseOpts([p], { archiveSource: true, archiveRoot }),
+    );
+    expect(r.sourceArchives.stored).toBe(1);
+    const receipt = r.files[0].sourceArchive!;
+    expect(receipt.status).toBe('stored');
+    const objectPath = join(archiveRoot, 'objects', receipt.sha256!.slice(0, 2), receipt.sha256!);
+    expect(readFileSync(objectPath, 'utf8')).toBe(sourceBytes);
+    expect(readFileSync(objectPath, 'utf8')).toContain(PLANTED_KEY);
+
+    const page = await engine.getPage(r.slugsTouched[0], { sourceId: 'default' });
+    expect(page?.compiled_truth).not.toContain(PLANTED_KEY);
+    const chunks = await engine.getChunks(r.slugsTouched[0], { sourceId: 'default' });
+    expect(JSON.stringify(chunks)).not.toContain(PLANTED_KEY);
+    const genericRaw = await engine.getRawData(r.slugsTouched[0], undefined, { sourceId: 'default' });
+    expect(JSON.stringify(genericRaw)).not.toContain(PLANTED_KEY);
+    const fm = page?.frontmatter as Record<string, any>;
+    expect(fm.transcript_import.source_archive).toMatchObject({
+      requested: true,
+      status: 'archived',
+      semantics: 'byte_exact_input_file',
+    });
+    expect(fm.transcript_import.source_archive.sha256).toBeUndefined();
+    expect(fm.transcript_import.source_archive.bytes).toBeUndefined();
+    const receiptKey = fm.transcript_import.source_archive.receipt_key as string;
+    expect(receiptKey).toMatch(/^[a-f0-9]{64}$/);
+    const durableReceiptPath = join(
+      archiveRoot,
+      'receipts',
+      receiptKey.slice(0, 2),
+      receiptKey,
+      `v2-${receipt.sha256}.json`,
+    );
+    expect(readFileSync(durableReceiptPath, 'utf8')).toContain(receipt.sha256!);
+    expect(readFileSync(durableReceiptPath, 'utf8')).not.toContain(PLANTED_KEY);
+
+    const replay = await runTranscriptsIngest(
+      engine,
+      baseOpts([p], { archiveSource: true, archiveRoot }),
+    );
+    expect(replay.sourceArchives.existing).toBe(1);
+    expect(replay.pages.skipped).toBeGreaterThan(0);
+
+    // Opting out later changes only the current-run page claim. The stable
+    // opaque key and private receipt history remain, so an archived object is
+    // not made undiscoverable by an archive-off rewrite.
+    const archiveOff = await runTranscriptsIngest(
+      engine,
+      baseOpts([p], { archiveSource: false, archiveRoot }),
+    );
+    const offPage = await engine.getPage(archiveOff.slugsTouched[0], { sourceId: 'default' });
+    expect((offPage?.frontmatter as any).transcript_import.source_archive).toMatchObject({
+      requested: false,
+      status: 'not_requested',
+      receipt_key: receiptKey,
+    });
+    expect(existsSync(durableReceiptPath)).toBe(true);
+
+    const archiveOnAgain = await runTranscriptsIngest(
+      engine,
+      baseOpts([p], { archiveSource: true, archiveRoot }),
+    );
+    const onPage = await engine.getPage(archiveOnAgain.slugsTouched[0], { sourceId: 'default' });
+    expect((onPage?.frontmatter as any).transcript_import.source_archive).toMatchObject({
+      status: 'archived',
+      receipt_key: receiptKey,
+    });
+  });
 });
 
 describe('part splitting + dangerous transitions', () => {
+  test('a sentinel after character 4,000 lands in chunks and keyword retrieval', async () => {
+    const p = join(tmp, 'complete-projection.jsonl');
+    const tail = 'quokka_tail_evidence_7f4d91';
+    writeFileSync(
+      p,
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'complete-projection-01',
+          timestamp: '2026-08-10T08:00:00.000Z',
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm-1',
+          timestamp: '2026-08-10T08:00:01.000Z',
+          message: {
+            role: 'user',
+            timestamp: '2026-08-10T08:00:01.000Z',
+            content: [{ type: 'text', text: `${'ordinary preface '.repeat(800)} ${tail}` }],
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const r = await runTranscriptsIngest(engine, baseOpts([p]));
+    expect(r.sessionsImported).toBe(1);
+    const page = await engine.getPage(r.slugsTouched[0], { sourceId: 'default' });
+    expect(page?.compiled_truth).toContain(tail);
+    const chunks = await engine.getChunks(r.slugsTouched[0], { sourceId: 'default' });
+    expect(chunks.some((c) => c.chunk_text.includes(tail))).toBe(true);
+    const hits = await engine.searchKeyword(tail, { sourceId: 'default', limit: 5 });
+    expect(hits.some((h) => h.slug === r.slugsTouched[0])).toBe(true);
+    const fm = page?.frontmatter as Record<string, any>;
+    expect(fm.transcript_import.version).toBe(2);
+    expect(fm.transcript_import.complete_projection).toBe(true);
+  });
+
   test('big session splits under the embed-skip threshold and every part is a real page', async () => {
     const p = writeBigAgentSession(tmp, 'bigsession-0001', 150);
     const r = await runTranscriptsIngest(engine, baseOpts([p]));
@@ -297,6 +827,92 @@ describe('part splitting + dangerous transitions', () => {
     }
     // Unique per-part identity (a shared id would dedup-skip parts 2..N).
     expect((p1!.frontmatter as any).id).not.toBe((p2!.frontmatter as any).id);
+  });
+
+  test('one message over 300KB stays searchable across every generated part', async () => {
+    const p = join(tmp, 'huge-single-message.jsonl');
+    const middle = 'single_message_middle_evidence_52ac';
+    const tail = 'single_message_tail_evidence_b731';
+    const text = `${'opening context line\n'.repeat(9000)}${middle}\n${
+      'closing context line\n'.repeat(9000)
+    }${tail}`;
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(300 * 1024);
+    writeFileSync(
+      p,
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'huge-single-message-01',
+          timestamp: '2026-08-10T08:00:00.000Z',
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm-1',
+          timestamp: '2026-08-10T08:00:01.000Z',
+          message: {
+            role: 'assistant',
+            timestamp: '2026-08-10T08:00:01.000Z',
+            content: [{ type: 'text', text }],
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const result = await runTranscriptsIngest(engine, baseOpts([p]));
+    expect(result.pages.imported).toBeGreaterThan(1);
+    for (const slug of result.slugsTouched) {
+      expect((await engine.getChunks(slug, { sourceId: 'default' })).length).toBeGreaterThan(0);
+    }
+    for (const sentinel of [middle, tail]) {
+      const hits = await engine.searchKeyword(sentinel, { sourceId: 'default', limit: 10 });
+      expect(hits.some((hit) => result.slugsTouched.includes(hit.slug))).toBe(true);
+    }
+  });
+
+  test('DB-configured low content_sanity.bytes_block still produces chunked pages', async () => {
+    const p = join(tmp, 'low-sanity-threshold.jsonl');
+    const tail = 'low_threshold_searchable_tail_c480';
+    const text = `${'bounded transcript context\n'.repeat(3500)}${tail}`;
+    writeFileSync(
+      p,
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'low-threshold-session-01',
+          timestamp: '2026-08-10T08:00:00.000Z',
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm-1',
+          timestamp: '2026-08-10T08:00:01.000Z',
+          message: {
+            role: 'user',
+            timestamp: '2026-08-10T08:00:01.000Z',
+            content: [{ type: 'text', text }],
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    await engine.setConfig('content_sanity.bytes_block', String(16 * 1024));
+    try {
+      const result = await runTranscriptsIngest(engine, baseOpts([p]));
+      expect(result.pages.imported).toBeGreaterThan(2);
+      for (const slug of result.slugsTouched) {
+        const page = await engine.getPage(slug, { sourceId: 'default' });
+        expect((page?.frontmatter as any).embed_skip).toBeUndefined();
+        expect((page?.frontmatter as any).transcript_import.rendered_body_target_bytes).toBe(
+          16 * 1024 - 1,
+        );
+        expect((await engine.getChunks(slug, { sourceId: 'default' })).length).toBeGreaterThan(0);
+      }
+      const hits = await engine.searchKeyword(tail, { sourceId: 'default', limit: 10 });
+      expect(hits.some((hit) => result.slugsTouched.includes(hit.slug))).toBe(true);
+    } finally {
+      await engine.unsetConfig('content_sanity.bytes_block');
+    }
   });
 
   test('split → shrink deletes stale higher parts (reconciliation)', async () => {
@@ -377,15 +993,133 @@ describe('error taxonomy', () => {
     expect(r.cleanScan).toBe(false);
   });
 
-  test('zero-session file raises the drift signal', async () => {
+  test('zero-session file raises drift but keeps a durable pre-parse recovery receipt', async () => {
     const empty = join(tmp, 'empty.jsonl');
     writeFileSync(
       empty,
       JSON.stringify({ type: 'session', version: 3, id: 'empty-session-1', timestamp: '2026-08-09T10:00:00.000Z' }) + '\n',
     );
-    const r = await runTranscriptsIngest(engine, baseOpts([empty], { format: 'openclaw' }));
+    const archiveRoot = join(tmp, 'zero-session-archive');
+    const r = await runTranscriptsIngest(
+      engine,
+      baseOpts([empty], { format: 'openclaw', archiveSource: true, archiveRoot }),
+    );
     expect(r.driftFiles).toBe(1);
     expect(r.sessionsImported).toBe(0);
+    const recoveryKey = r.files[0].sourceArchive?.fileReceiptKey;
+    expect(recoveryKey).toMatch(/^[a-f0-9]{64}$/);
+    const fileReceiptDir = join(
+      archiveRoot,
+      'file-receipts',
+      recoveryKey!.slice(0, 2),
+      recoveryKey!,
+    );
+    expect(existsSync(fileReceiptDir)).toBe(true);
+    expect(readdirSync(fileReceiptDir)).toHaveLength(1);
+  });
+
+  test('run-level integrity abort closes a suspended adapter generator', async () => {
+    const source = join(tmp, 'cleanup.jsonl');
+    writeFileSync(source, '{}\n');
+    let cleaned = false;
+    const cleanupAdapter: TranscriptAdapter = {
+      ...codexAdapter,
+      detect: () => true,
+      async *parse() {
+        try {
+          yield {
+            meta: {
+              harness: 'codex',
+              sessionId: 'cleanup-on-abort',
+              startedAt: '2026-08-20T10:00:00.000Z',
+              raw: { source_path: source },
+            },
+            messages: [{
+              role: 'user',
+              timestamp: '2026-08-20T10:00:00.000Z',
+              text: 'force raw metadata write after page import',
+            }],
+          };
+          return { bytesRead: 3, skippedLines: 0, truncated: false, sessions: 1 };
+        } finally {
+          cleaned = true;
+        }
+      },
+    };
+    const originalPutRawData = engine.putRawData.bind(engine);
+    engine.putRawData = async () => {
+      throw new Error('forced putRawData failure');
+    };
+    try {
+      await expect(runTranscriptsIngest(
+        engine,
+        baseOpts([source], { adapters: [cleanupAdapter], format: 'codex' }),
+      )).rejects.toThrow(/putRawData failed/);
+      expect(cleaned).toBe(true);
+    } finally {
+      engine.putRawData = originalPutRawData;
+    }
+  });
+
+  test('abort between sessions returns partial progress and closes the adapter generator', async () => {
+    const source = join(tmp, 'abort-between-sessions.jsonl');
+    writeFileSync(source, '{}\n');
+    const controller = new AbortController();
+    let yielded = 0;
+    let cleaned = false;
+    let progressCalls = 0;
+    const abortingAdapter: TranscriptAdapter = {
+      ...codexAdapter,
+      detect: () => true,
+      async *parse() {
+        try {
+          for (let i = 1; i <= 3; i++) {
+            yielded++;
+            yield {
+              meta: {
+                harness: 'codex',
+                sessionId: `abort-session-${i}`,
+                startedAt: `2026-08-2${i}T10:00:00.000Z`,
+              },
+              messages: [{
+                role: 'user',
+                timestamp: `2026-08-2${i}T10:00:00.000Z`,
+                text: `session ${i} evidence`,
+              }],
+            };
+          }
+          return { bytesRead: 3, skippedLines: 0, truncated: false, sessions: 3 };
+        } finally {
+          cleaned = true;
+        }
+      },
+    };
+
+    const result = await runTranscriptsIngest(engine, baseOpts([source], {
+      adapters: [abortingAdapter],
+      format: 'codex',
+      signal: controller.signal,
+      onSession: () => {
+        progressCalls++;
+        if (progressCalls === 2) controller.abort(new Error('test cancellation'));
+      },
+    }));
+
+    expect(result.pages.imported).toBe(1);
+    expect(result.sessionsImported).toBe(1);
+    expect(result.sessionsErrored).toBe(0);
+    expect(result.erroredFiles).toBe(0);
+    expect(result.cleanScan).toBe(false);
+    expect(yielded).toBe(2);
+    expect(cleaned).toBe(true);
+    const firstSlug = buildTranscriptSlug('codex', '2026-08-21T10:00:00.000Z', {
+      sessionId: 'abort-session-1',
+    });
+    const secondSlug = buildTranscriptSlug('codex', '2026-08-22T10:00:00.000Z', {
+      sessionId: 'abort-session-2',
+    });
+    expect(await engine.getPage(firstSlug, { sourceId: 'default' })).not.toBeNull();
+    expect(await engine.getPage(secondSlug, { sourceId: 'default' })).toBeNull();
   });
 });
 
@@ -485,15 +1219,18 @@ describe('all six formats travel the FULL pipeline (parse → redact → render 
 });
 
 describe('raw metadata redaction [security: raw rides the REDACTED copy]', () => {
-  test('secrets in session metadata never reach raw_data', async () => {
-    const p = join(tmp, 'meta-secret.jsonl');
+  test('secrets in session metadata and source paths never reach raw_data or page provenance', async () => {
+    const secretPathDir = join(tmp, `source-${PLANTED_KEY}`);
+    mkdirSync(secretPathDir);
+    const p = join(secretPathDir, 'meta-secret.jsonl');
+    const sourceSessionId = `provider-session-${PLANTED_KEY}`;
     writeFileSync(
       p,
       [
         JSON.stringify({
           type: 'session',
           version: 3,
-          id: 'meta-secret-01',
+          id: sourceSessionId,
           timestamp: '2026-08-09T10:00:00.000Z',
           cwd: `/home/alice/${PLANTED_KEY}-project`,
         }),
@@ -509,13 +1246,22 @@ describe('raw metadata redaction [security: raw rides the REDACTED copy]', () =>
         }),
       ].join('\n') + '\n',
     );
-    const r = await runTranscriptsIngest(engine, baseOpts([p]));
+    const progressIds: string[] = [];
+    const r = await runTranscriptsIngest(
+      engine,
+      baseOpts([p], { onSession: (id: string) => progressIds.push(id) }),
+    );
     expect(r.sessionsImported).toBe(1);
+    expect(JSON.stringify(r)).not.toContain(PLANTED_KEY);
+    expect(progressIds.join('\n')).not.toContain(PLANTED_KEY);
     const raw = await engine.getRawData(r.slugsTouched[0], undefined, { sourceId: 'default' });
     expect(raw.length).toBeGreaterThan(0);
     const stored = JSON.stringify(raw[0].data);
     expect(stored).not.toContain(PLANTED_KEY);
     expect(stored).toContain('<REDACTED:');
+    const page = await engine.getPage(r.slugsTouched[0], { sourceId: 'default' });
+    expect(page?.source_uri).not.toContain(PLANTED_KEY);
+    expect(page?.source_uri).toContain('<REDACTED:');
   });
 });
 

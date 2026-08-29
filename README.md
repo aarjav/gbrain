@@ -259,27 +259,46 @@ How the open-loop engine decides who's waiting: [`docs/guides/open-loops.md`](do
 Your other agents' histories import in one command. `gbrain transcripts ingest`
 parses agent session logs (Claude Code, Codex, OpenClaw, Hermes) and extracted
 consumer chat exports (ChatGPT / Claude.ai `conversations.json`) into readable
-conversation pages with provenance back to the exact session file. Secrets are
-scrubbed from message bodies, titles, speakers, and session metadata before
-anything is written, embedding is off by default for bulk backfills, and
-re-runs are free — unchanged sessions skip on content hash:
+conversation pages. The full parsed post-redaction text is searchable—large
+messages are segmented, never silently capped—and the built-in adapters declare
+their known omissions/rewrites and source-file read coverage in frontmatter, so
+a bounded head+tail read is never presented as a complete source-file read.
+Segment metadata also preserves each source timestamp separately from the
+full-precision effective UTC time used for minute-precision page anchors, and
+declares when a missing message time came from the session start or preceding
+message. Secrets are scrubbed from message bodies, titles, speakers, and session
+metadata before searchable data is written. For durable source evidence, an
+explicit flag also snapshots the exact input bytes into a private
+content-addressed host archive, binds parsing to that immutable object, writes a
+pre-parse file receipt, and records opaque versioned per-conversation receipt
+revisions. Searchable pages keep only stable archive status/version/semantics
+and the opaque receipt key; volatile object digest and size stay in private
+receipts and the local per-file CLI outcome, so an unrelated change elsewhere
+in one export does not churn an unchanged conversation page. The transcript
+pipeline never puts raw objects into LLM/search/git surfaces. Embedding is off
+by default for bulk backfills, and re-runs are free:
 
 ```bash
 gbrain transcripts ingest                    # discover importable session logs
 gbrain transcripts ingest --all              # import everything discovered
 gbrain transcripts ingest ~/Downloads/conversations.json  # consumer export (unzip first)
+gbrain transcripts ingest --archive-source <export>       # opt-in exact local source snapshot
 gbrain transcripts ingest --max-bytes 4gb <store>          # oversized store; omit to keep per-format caps
 gbrain transcripts status                    # found vs imported, per harness
 ```
+
+Fidelity and archive threat model:
+[`docs/designs/MEMPALACE_TRANSCRIPT_FIDELITY.md`](docs/designs/MEMPALACE_TRANSCRIPT_FIDELITY.md).
 
 **Say to your agent:** *"Import my conversations from my chatgpt export at ~/Downloads/conversations.json"* — *"Archive my session transcripts"* — and later, *"When did I first discuss agent memory?"* (the archive answers origin questions with dated quotes).
 
 Or connect the account and skip the manual export entirely. `gbrain connectors`
 syncs your ChatGPT and Claude conversation history live, using your own browser
-session cookie — incrementally (a durable per-provider watermark, plus a
-trailing-window gap-heal), through the same redaction + idempotency pipeline, and
-optionally on a schedule. Credentials stay on your machine (`~/.gbrain/connectors/*.json`,
-0600) and are sent only to the provider's own host:
+session cookie — incrementally (a durable watermark scoped to provider, target
+source, transcript projection version, and archive mode, plus a trailing-window
+gap-heal), through the same redaction + idempotency pipeline, and optionally on a
+schedule. Credentials stay on your machine (`~/.gbrain/connectors/*.json`, 0600)
+and are sent only to the provider's own host:
 
 ```bash
 gbrain connectors auth chatgpt --cookie -    # paste the Cookie header (stdin keeps it out of argv)

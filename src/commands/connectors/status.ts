@@ -7,15 +7,16 @@
  */
 
 import type { BrainEngine } from '../../core/engine.ts';
+import { isConfigTruthy } from '../../core/config.ts';
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
 import { connectorProviders, getConnectorProvider } from '../../core/connectors/registry.ts';
 import { credentialMode, resolveCredential } from '../../core/connectors/credentials.ts';
 import {
+  activeWatermarkKey,
   authErrorAtKey,
   autoSyncKey,
-  isTruthy,
   lastSyncAtKey,
-  watermarkKey,
+  sourceIdKey,
 } from '../../core/connectors/config-keys.ts';
 
 export async function runConnectorStatus(engine: BrainEngine, args: string[]): Promise<void> {
@@ -31,6 +32,8 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
   }
 
   const rows = [];
+  const archiveSource = isConfigTruthy(await engine.getConfig('transcripts.archive_source'));
+  const sourceId = (await engine.getConfig(sourceIdKey())) || 'default';
   for (const prov of providers) {
     if (!prov) continue;
     const resolved = resolveCredential(prov.name);
@@ -42,10 +45,11 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
       credential_source: resolved?.source ?? null,
       credential_file_mode: credentialMode(prov.name),
       token_expires_at: resolved?.cred.expiresAt ?? null,
-      auto_sync: isTruthy(await engine.getConfig(autoSyncKey(prov.name))),
-      last_sync_at: (await engine.getConfig(lastSyncAtKey(prov.name))) || null,
+      auto_sync: isConfigTruthy(await engine.getConfig(autoSyncKey(prov.name))),
+      last_sync_at: (await engine.getConfig(lastSyncAtKey(prov.name, sourceId))) || null,
       auth_error_at: (await engine.getConfig(authErrorAtKey(prov.name))) || null,
-      watermark_iso: (await engine.getConfig(watermarkKey(prov.name))) || null,
+      source_id: sourceId,
+      watermark_iso: (await engine.getConfig(activeWatermarkKey(prov.name, archiveSource, sourceId))) || null,
     });
   }
 
@@ -59,7 +63,7 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
     const auth = r.auth_error_at ? `  ⚠ auth error at ${r.auth_error_at} (re-auth)` : '';
     console.log(
       `${r.provider}  [${r.spec_target_status}]  ${cred}  auto_sync=${r.auto_sync}\n` +
-        `  last_sync: ${r.last_sync_at ?? 'never'}  watermark: ${r.watermark_iso ?? 'none'}${auth}`,
+        `  source: ${r.source_id}  last_sync: ${r.last_sync_at ?? 'never'}  watermark: ${r.watermark_iso ?? 'none'}${auth}`,
     );
   }
 }

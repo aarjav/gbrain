@@ -37,11 +37,34 @@ describe('--max-bytes CLI validation (gbrain#4149)', () => {
   });
 });
 
+describe('--archive-source CLI and checkpoint scope', () => {
+  test('positive and negative flags provide an explicit config override', () => {
+    expect((parseIngestArgs(['a.jsonl', '--archive-source']) as any).archiveSource).toBe(true);
+    expect((parseIngestArgs(['a.jsonl', '--no-archive-source']) as any).archiveSource).toBe(false);
+    expect((parseIngestArgs(['a.jsonl']) as any).archiveSource).toBeUndefined();
+  });
+
+  test('enabling source archival cannot reuse a compact-import watermark', () => {
+    const base = {
+      sourceId: 'default',
+      pathspec: '/tmp/session.jsonl',
+      format: 'codex',
+      version: 2,
+    };
+    const compact = fingerprint(ingestCheckpointFingerprintInput(base));
+    const archived = fingerprint(
+      ingestCheckpointFingerprintInput({ ...base, archiveSource: true }),
+    );
+    expect(archived).not.toBe(compact);
+  });
+});
+
 describe('cap threading to adapters (gbrain#4149)', () => {
   function stubAdapter(seen: Array<ParseSessionsOpts | undefined>): TranscriptAdapter {
     return {
       format: 'claude-code' as never,
       specTarget: 'claude-code' as never,
+      declaredTransformations: ['test_projection'],
       detect: () => true,
       // eslint-disable-next-line require-yield
       parse: async function* (_path: string, opts?: ParseSessionsOpts) {

@@ -103,7 +103,7 @@ function claudeDetail(c: FixtureConversation): Record<string, unknown> {
   const chat_messages = c.turns.map((t) => {
     const created = new Date(ts * 1000).toISOString();
     ts += 30;
-    // Live claude returns content blocks; the provider assembles text from them.
+    // Live Claude returns content blocks; the transcript adapter projects text.
     return {
       uuid: `m-${created}`,
       sender: t.role === 'user' ? 'human' : 'assistant',

@@ -95,6 +95,12 @@ function scanForClaudeLine(text: string): boolean {
 export const claudeCodeAdapter: TranscriptAdapter = {
   format: 'claude-code',
   specTarget: SPEC_TARGET,
+  declaredTransformations: [
+    'user_and_assistant_turns_only',
+    'tool_thinking_image_and_unknown_blocks_rendered_as_placeholders',
+    'sidechains_summaries_and_control_records_omitted',
+    'text_whitespace_trimmed',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.jsonl')) return false;
@@ -126,10 +132,11 @@ export const claudeCodeAdapter: TranscriptAdapter = {
     path: string,
     opts: ParseSessionsOpts = {},
   ): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const r = parseClaudeSessionFile(path, {
       maxBytes: opts.maxBytes ?? TRANSCRIPT_JSONL_HARD_CAP,
     });
-    const sessionId = r.sessionId || basename(path, '.jsonl');
+    const sessionId = r.sessionId || basename(sourcePath, '.jsonl');
     let sessions = 0;
     if (r.turns.length > 0) {
       sessions = 1;
@@ -139,7 +146,7 @@ export const claudeCodeAdapter: TranscriptAdapter = {
           sessionId,
           cwd: r.cwd,
           startedAt: r.startedAt || undefined,
-          raw: { sessionId, cwd: r.cwd ?? null, source_path: path },
+          raw: { sessionId, cwd: r.cwd ?? null, source_path: sourcePath },
         },
         messages: r.turns.map((t) => ({
           role: t.role,

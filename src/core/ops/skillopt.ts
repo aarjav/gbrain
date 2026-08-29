@@ -10,6 +10,7 @@
 
 import type { Operation } from './contract.ts';
 import { OperationError } from './contract.ts';
+import { isTranscriptSourceArchivePath } from '../transcripts/source-archive.ts';
 
 // v0.41.18.0 (A7 + T16, codex finding #5): MCP op for federated / thin-client
 // brain installs to drive `gbrain onboard --auto` over MCP. Admin scope
@@ -142,6 +143,17 @@ const run_skillopt: Operation = {
   scope: 'admin',
   localOnly: false,
   handler: async (ctx, p) => {
+    for (const [label, candidate] of [
+      ['benchmark_path', p.benchmark_path],
+      ['held_out_path', p.held_out_path],
+    ] as const) {
+      if (typeof candidate === 'string' && isTranscriptSourceArchivePath(candidate)) {
+        throw new OperationError(
+          'permission_denied',
+          `run_skillopt: ${label} cannot read the transcript source archive`,
+        );
+      }
+    }
     // SECURITY: skill_name is joined into filesystem paths (SKILL.md, default
     // benchmark, checkpoint, history, best.md, proposed.md). A traversal-shaped
     // name (`../`, absolute) would escape the skills dir even WITH the

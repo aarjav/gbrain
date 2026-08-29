@@ -924,11 +924,10 @@ export async function liveSyncStatus(
  * expires mid-operation and a second worker could enter while the first is
  * still alive (codex finding C5 / T4).
  *
- * Solution: wrap the work in a setInterval refresh that bumps the TTL every
- * (TTL/6) ms while the operation runs. On every refresh tick, ALSO fire a
- * SELECT 1 backend-alive heartbeat (codex A4 / X1 part 3) to prove the
- * lock-holding backend is still responsive — if heartbeat hangs past
- * HEARTBEAT_TIMEOUT_MS, abort the operation and release the lock.
+ * Solution: wrap the work in a setInterval fenced refresh that bumps the TTL
+ * every (TTL/6) ms while the operation runs. A transient refresh failure logs
+ * and retries; a refresh that proves ownership was lost stops renewal and may
+ * notify a cooperative caller through `onLockLost`.
  *
  * Lock-id naming convention: `<scope>:<dbname>` (e.g. `gbrain-migrate:postgres`)
  * for multi-tenant safety per cherry D4. Caller composes the dbname.
@@ -951,11 +950,13 @@ export interface WithRefreshingLockOpts {
   ttlMinutes?: number;
   /** Heartbeat-fail threshold in ms — abort if SELECT 1 takes longer. Default 30000. */
   heartbeatTimeoutMs?: number;
+  /** Called when fenced refresh proves this acquisition no longer owns the row. */
+  onLockLost?: (error: LockStolenError) => void;
 }
 
 /**
  * Acquire `lockId`, run `work`, release lock. Auto-refreshes TTL on a
- * setInterval timer; aborts on backend-hang (SELECT 1 heartbeat fails).
+ * setInterval timer; fenced ownership loss invokes `onLockLost` when supplied.
  *
  * If acquire fails (existing live holder), throws LockUnavailableError.
  */
@@ -1014,13 +1015,18 @@ export async function withRefreshingLock<T>(
           // W0 (D5.10): the fenced refresh matched 0 rows — the lock was
           // stolen or force-cleared. Further refreshes are pointless (and a
           // fenced refresh can never re-take the successor's row). Stop the
-          // heartbeat and shout; the work itself keeps running (this wrapper
-          // has no cancellation seam — W7 threads one through its consumers),
-          // but mutual exclusion is GONE and the degraded-heartbeat exit
-          // message names it.
+          // heartbeat and shout. Consumers that can cooperatively cancel wire
+          // onLockLost; legacy callers keep their prior behavior and rely on
+          // the degraded-heartbeat warning plus TTL/finally cleanup.
           clearInterval(interval);
           healthOk = false;
-          process.stderr.write(`[lock-refresh] ${lockId}: ${new LockStolenError(lockId).message} — heartbeat stopped, mutual exclusion lost\n`);
+          const stolen = new LockStolenError(lockId);
+          try {
+            opts.onLockLost?.(stolen);
+          } catch {
+            // Observability/cancellation callbacks cannot resurrect ownership.
+          }
+          process.stderr.write(`[lock-refresh] ${lockId}: ${stolen.message} — heartbeat stopped, mutual exclusion lost\n`);
           return;
         }
         healthOk = true;

@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
+import { transcriptSourceArchiveRoot } from '../../src/core/transcripts/source-archive.ts';
 
 // Hermetic skills dir: a real dir reached through a symlink, so the
 // nearest-existing-ancestor confine() branch is exercised the way Conductor
@@ -100,6 +101,34 @@ describe('run_skillopt skill_name validation (both trust tiers)', () => {
       for (const bad of ['../etc', 'Foo', '/abs', '', 'a b']) {
         await expectCode(run_skillopt.handler(ctxOf({ remote }), { skill_name: bad }), 'invalid_params');
       }
+      expect(runSkillOptCalls.length).toBe(0);
+    });
+  }
+});
+
+describe('run_skillopt transcript archive isolation (both trust tiers)', () => {
+  for (const remote of [true, false]) {
+    test(`remote=${remote}: benchmark and held-out paths beneath the archive are denied`, async () => {
+      const archiveObject = join(
+        transcriptSourceArchiveRoot(),
+        'objects',
+        'aa',
+        'a'.repeat(64),
+      );
+      await expectCode(
+        run_skillopt.handler(ctxOf({ remote }), {
+          skill_name: 'test-skill',
+          benchmark_path: archiveObject,
+        }),
+        'permission_denied',
+      );
+      await expectCode(
+        run_skillopt.handler(ctxOf({ remote }), {
+          skill_name: 'test-skill',
+          held_out_path: archiveObject,
+        }),
+        'permission_denied',
+      );
       expect(runSkillOptCalls.length).toBe(0);
     });
   }

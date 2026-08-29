@@ -2,9 +2,9 @@
  * providers/claude.ts — the Claude.ai live connector.
  *
  * Fetches the user's OWN conversation history from claude.ai's web API using
- * the `sessionKey` cookie, normalized to the flat shape the existing
- * `claude-export` transcript adapter parses (top-level array of
- * `{uuid, name, created_at, chat_messages:[{uuid, sender, created_at, text}]}`).
+ * the `sessionKey` cookie. Detail payloads are returned without projection so
+ * optional source archival retains every provider field/content block; the
+ * `claude-export` transcript adapter owns the declared text-only projection.
  *
  * Endpoints (provisional — see CLAUDE_WEB_API_SPEC_TARGET):
  *   GET /api/organizations                                         → [{uuid, ...}]
@@ -39,8 +39,8 @@ export const CLAUDE_WEB_API_SPEC_TARGET: HostSpecTarget = {
   note:
     'Cookie-auth (sessionKey). Org discovered via GET /api/organizations (first uuid). ' +
     'chat_conversations lists {uuid,name,created_at,updated_at}; the detail ' +
-    '(?tree=True&rendering_mode=messages) returns chat_messages[] whose text is ' +
-    'assembled from content blocks when a flat text is absent; sender human/assistant. ' +
+    '(?tree=True&rendering_mode=messages) returns chat_messages[] with flat text ' +
+    'or content blocks; the transcript adapter projects human/assistant text. ' +
     'PROVISIONAL: shapes from public documentation + the export adapter fixtures, ' +
     'not probed live in this repo; drift alarm (no array / no chat_messages) is the backstop.',
 };
@@ -56,13 +56,6 @@ interface ConvRow {
   created_at?: string;
   updated_at?: string;
 }
-interface MsgRow {
-  uuid?: string;
-  sender?: string;
-  created_at?: string;
-  text?: string;
-  content?: Array<{ type?: string; text?: string }>;
-}
 
 async function resolveOrg(client: ConnectorClient, signal?: AbortSignal): Promise<string> {
   const cached = memoOrg.get(client);
@@ -74,19 +67,6 @@ async function resolveOrg(client: ConnectorClient, signal?: AbortSignal): Promis
   const org = orgs[0].uuid;
   memoOrg.set(client, org);
   return org;
-}
-
-/** Assemble message text: prefer flat `text`, else join text-type content blocks. */
-function messageText(m: MsgRow): string {
-  if (typeof m.text === 'string' && m.text.trim()) return m.text;
-  if (Array.isArray(m.content)) {
-    return m.content
-      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text as string)
-      .join('\n')
-      .trim();
-  }
-  return '';
 }
 
 export const claudeProvider: ChatHistoryProvider = {
@@ -164,27 +144,17 @@ export const claudeProvider: ChatHistoryProvider = {
       `/api/organizations/${encodeURIComponent(org)}/chat_conversations/${encodeURIComponent(id)}?tree=True&rendering_mode=messages`,
       { signal: opts.signal },
     );
-    const rawMsgs = Array.isArray((conv as { chat_messages?: unknown }).chat_messages)
-      ? ((conv as { chat_messages: MsgRow[] }).chat_messages)
-      : null;
-    if (!rawMsgs) {
+    if (typeof conv.uuid !== 'string' || !conv.uuid) {
+      throw new Error(`claude: conversation ${id} has no uuid (shape drift)`);
+    }
+    if (!Array.isArray((conv as { chat_messages?: unknown }).chat_messages)) {
       throw new Error(`claude: conversation ${id} has no chat_messages (shape drift)`);
     }
-    // Normalize each message to a flat {uuid, sender, created_at, text} the
-    // claude-export adapter parses (assemble text from content blocks).
-    const chat_messages = rawMsgs.map((m) => ({
-      uuid: typeof m.uuid === 'string' ? m.uuid : '',
-      sender: m.sender,
-      created_at: typeof m.created_at === 'string' ? m.created_at : '',
-      text: messageText(m),
-    }));
-    return {
-      uuid: typeof conv.uuid === 'string' ? conv.uuid : id,
-      name: typeof conv.name === 'string' ? conv.name : undefined,
-      created_at: conv.created_at,
-      updated_at: conv.updated_at,
-      chat_messages,
-    };
+    // Do not select, trim, flatten, or rewrite provider fields here. The
+    // private archive snapshots this fetched JSON structure, including
+    // unknown fields and non-text content blocks. Searchable pages are the
+    // adapter's separately declared derived projection.
+    return conv;
   },
 
   sessionInstructions(): string {

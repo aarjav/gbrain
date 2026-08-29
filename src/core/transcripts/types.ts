@@ -36,7 +36,7 @@ export interface TranscriptMessage {
   role: 'user' | 'assistant';
   /** Display name when the source carries one (consumer exports); omitted → role label. */
   speaker?: string;
-  /** ISO 8601 UTC, from the SOURCE. Adapters never invent timestamps. */
+  /** ISO 8601 with an explicit offset, from the SOURCE. Adapters never invent timestamps. */
   timestamp: string;
   text: string;
 }
@@ -48,8 +48,19 @@ export interface TranscriptSessionMeta {
   title?: string;
   cwd?: string;
   model?: string;
-  /** ISO 8601 UTC session start; slug date derives from this (fallback: first message). */
+  /** ISO 8601 source session start; its source-calendar date drives the historical slug. */
   startedAt?: string;
+  /**
+   * Actual file-read coverage applied before record selection. Most adapters
+   * consume the complete file or reject it; Codex can explicitly degrade to a
+   * bounded head+tail read under an operator-supplied byte budget.
+   */
+  sourceRead?: {
+    mode: 'complete_file' | 'bounded_head_tail';
+    truncated: boolean;
+    sourceBytes: number;
+    bytesRead: number;
+  };
   /**
    * Raw session metadata for engine.putRawData — a plain OBJECT, never a
    * pre-stringified JSON string (the postgres.js double-encode trap).
@@ -83,11 +94,25 @@ export interface ParseSessionsOpts {
    * read, so an over-budget rollout still imports.
    */
   maxBytes?: number;
+  /**
+   * Original logical input path when `path` is an immutable archived copy.
+   * Adapters must use this only for fallback identity and provenance metadata;
+   * every byte read for parsing must still come from `path`.
+   */
+  sourcePath?: string;
 }
 
 export interface TranscriptAdapter {
   format: TranscriptFormat;
   specTarget: HostSpecTarget;
+  /**
+   * Stable declarations of adapter-level rewrites and omissions between the
+   * provider record and `ParsedSession.messages`. Transcript pages preserve
+   * the complete parsed projection, but they are not byte-verbatim provider
+   * logs; keeping that boundary beside the dated host spec makes fidelity
+   * explicit and testable.
+   */
+  declaredTransformations?: readonly string[];
   /** Cheap sniff over the file's head bytes; detect.ts owns ordering. */
   detect(path: string, sample: Buffer): boolean;
   parse(path: string, opts?: ParseSessionsOpts): AsyncGenerator<ParsedSession, FileDiagnostics>;
@@ -148,9 +173,11 @@ const TITLE_SLUG_MAX = 48;
  * ChatGPT threads:   conversations/chatgpt/YYYY-MM-DD-<titleslug>-<hash12>
  * Claude.ai threads: conversations/claude/YYYY-MM-DD-<titleslug>-<hash12>
  *
- * `dateIso` is the session start (UTC); callers fall back to the first
- * message timestamp when the source lacks a start time. Part pages append
- * their own `-pN` suffix at render time — never here.
+ * `dateIso` is the session start in its source representation; callers fall
+ * back to the first message timestamp when the source lacks a start time.
+ * Its source calendar day is intentionally stable across transcript schema
+ * upgrades even when UTC normalization would cross midnight. Part pages
+ * append their own `-pN` suffix at render time — never here.
  */
 export function buildTranscriptSlug(
   format: TranscriptFormat,

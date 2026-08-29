@@ -6,13 +6,15 @@
  *   - sync stalled: `auto_sync` on but `last_sync_at` older than
  *     `connectors.doctor_stale_hours` (default 72 — NOT the dispatch floor, so
  *     a manual sync a few hours ago never nags)
- *   - drift: the latest connector receipt reports skipped conversations
+ *   - drift: the latest matching connector receipt reports a parsed source
+ *     that unexpectedly yielded no conversations
  *
  * Gated on a credential existing; a manual-lane user (auto_sync off) is never
  * flagged for staleness. Never prints the credential value.
  */
 
 import type { BrainEngine } from '../../../core/engine.ts';
+import { isConfigTruthy } from '../../../core/config.ts';
 import type { Check } from '../../doctor.ts';
 import { connectorProviderNames } from '../../../core/connectors/registry.ts';
 import { loadCredential } from '../../../core/connectors/credentials.ts';
@@ -21,8 +23,8 @@ import {
   autoSyncKey,
   doctorStaleHoursKey,
   DEFAULT_DOCTOR_STALE_HOURS,
-  isTruthy,
   lastSyncAtKey,
+  sourceIdKey,
 } from '../../../core/connectors/config-keys.ts';
 
 export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check> {
@@ -37,6 +39,13 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
   const problems: string[] = [];
   let anyCredential = false;
   const now = Date.now();
+  const sourceId = (await engine.getConfig(sourceIdKey())) || 'default';
+  let connectorLog: Awaited<ReturnType<BrainEngine['getIngestLog']>> = [];
+  try {
+    connectorLog = await engine.getIngestLog({ limit: 100, sourceIds: [sourceId] });
+  } catch {
+    // ingest_log read is best-effort
+  }
 
   for (const provider of connectorProviderNames()) {
     const cred = loadCredential(provider);
@@ -49,8 +58,8 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
       continue; // a dead credential subsumes staleness
     }
 
-    if (isTruthy(await engine.getConfig(autoSyncKey(provider)))) {
-      const lastSyncAt = await engine.getConfig(lastSyncAtKey(provider));
+    if (isConfigTruthy(await engine.getConfig(autoSyncKey(provider)))) {
+      const lastSyncAt = await engine.getConfig(lastSyncAtKey(provider, sourceId));
       const lastMs = lastSyncAt ? Date.parse(lastSyncAt) : NaN;
       if (!Number.isFinite(lastMs) || now - lastMs >= staleHours * 3_600_000) {
         problems.push(
@@ -58,17 +67,21 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
         );
       }
     }
-  }
 
-  // Drift: latest connector receipt reports skipped conversations.
-  try {
-    const log = await engine.getIngestLog({ limit: 20 });
-    const latest = log.find((e) => e.source_type === 'connector');
+    // Drift is scoped to the same provider + configured source as its
+    // heartbeat. A newer manual sync for another source/provider must not
+    // hide (or fabricate) this provider's health signal.
+    const latest = connectorLog.find(
+      (e) =>
+        e.source_type === 'connector' &&
+        e.source_id === sourceId &&
+        e.source_ref.startsWith(`${provider}:`),
+    );
     if (latest && /DRIFT/.test(latest.summary)) {
-      problems.push('last connector sync reported format drift — the provider API shape may have changed');
+      problems.push(
+        `${provider}: last connector sync reported format drift — the provider API shape may have changed`,
+      );
     }
-  } catch {
-    // ingest_log read is best-effort
   }
 
   if (!anyCredential) {

@@ -67,6 +67,12 @@ function textFromBlocks(content: unknown, blockType: string): string {
 export const codexAdapter: TranscriptAdapter = {
   format: 'codex',
   specTarget: CODEX_SPEC_TARGET,
+  declaredTransformations: [
+    'typed_user_and_assistant_output_text_only',
+    'reasoning_tool_context_and_telemetry_records_omitted',
+    'text_whitespace_trimmed',
+    'bounded_head_tail_projection_when_over_budget',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.jsonl')) return false;
@@ -86,6 +92,7 @@ export const codexAdapter: TranscriptAdapter = {
   },
 
   async *parse(path: string, opts: ParseSessionsOpts = {}): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const budget = Math.max(1, Math.floor(opts.maxBytes ?? TRANSCRIPT_JSONL_HARD_CAP));
     const size = statSync(path).size;
     let raw: string;
@@ -157,7 +164,7 @@ export const codexAdapter: TranscriptAdapter = {
           cwd: cwd ?? null,
           cli_version: typeof payload.cli_version === 'string' ? payload.cli_version : null,
           model_provider: typeof payload.model_provider === 'string' ? payload.model_provider : null,
-          source_path: path,
+          source_path: sourcePath,
         };
         continue;
       }
@@ -178,14 +185,20 @@ export const codexAdapter: TranscriptAdapter = {
     let sessions = 0;
     if (messages.length > 0) {
       sessions = 1;
-      const sid = sessionId || basename(path, '.jsonl');
+      const sid = sessionId || basename(sourcePath, '.jsonl');
       yield {
         meta: {
           harness: 'codex',
           sessionId: sid,
           cwd,
           startedAt: startedAt || messages[0].timestamp || undefined,
-          raw: rawMeta ?? { session_id: sid, source_path: path },
+          sourceRead: {
+            mode: truncated ? 'bounded_head_tail' : 'complete_file',
+            truncated,
+            sourceBytes: size,
+            bytesRead,
+          },
+          raw: rawMeta ?? { session_id: sid, source_path: sourcePath },
         },
         messages,
       };

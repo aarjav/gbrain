@@ -1,7 +1,7 @@
 /**
  * connector-sync-handler e2e (PGLite) — the minion handler contract:
- * single-flight lock (already_in_progress, not a throw), terminal auth_required
- * returned (not thrown), and lock released so a later job proceeds.
+ * single-flight lock (contention stays retryable), terminal auth_required
+ * returned, and lock released so a later source job proceeds.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,7 +9,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
-import { makeConnectorSyncHandler, connectorSyncLockId } from '../../src/core/minions/handlers/connector-sync.ts';
+import {
+  ConnectorSyncLockBusyError,
+  makeConnectorSyncHandler,
+  connectorSyncLockId,
+} from '../../src/core/minions/handlers/connector-sync.ts';
 import { tryAcquireDbLock } from '../../src/core/db-lock.ts';
 import type { MinionJobContext } from '../../src/core/minions/types.ts';
 
@@ -70,15 +74,20 @@ describe('connector-sync handler', () => {
     await relock!.release();
   });
 
-  test('lock contention → already_in_progress (not a throw)', async () => {
+  test('provider lock contention rejects retryably; a second source runs after release', async () => {
     const held = await tryAcquireDbLock(engine, connectorSyncLockId('chatgpt'), 5);
     expect(held).not.toBeNull();
+    const handler = makeConnectorSyncHandler(engine);
     try {
-      const handler = makeConnectorSyncHandler(engine);
-      const r = (await handler(fakeJob({ provider: 'chatgpt', sourceId: 'default' }))) as { status: string };
-      expect(r.status).toBe('already_in_progress');
+      await expect(handler(fakeJob({ provider: 'chatgpt', sourceId: 'research' })))
+        .rejects.toBeInstanceOf(ConnectorSyncLockBusyError);
     } finally {
       await held!.release();
     }
+    const retried = (await handler(fakeJob({
+      provider: 'chatgpt',
+      sourceId: 'research',
+    }))) as { status: string };
+    expect(retried.status).toBe('auth_required');
   });
 });

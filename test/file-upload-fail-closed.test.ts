@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName, OperationError } from '../src/core/operations.ts';
+import { transcriptSourceArchiveRoot } from '../src/core/transcripts/source-archive.ts';
 
 let engine: PGLiteEngine;
 let storageDir: string;
@@ -52,6 +53,25 @@ function mkCtx(withStorage: boolean) {
 }
 
 describe('file_upload fail-closed (#4302)', () => {
+  test('transcript source archives are denied even for trusted local uploads', async () => {
+    const op = operationsByName['file_upload'];
+    const archiveObject = join(
+      transcriptSourceArchiveRoot(),
+      'objects',
+      'aa',
+      'a'.repeat(64),
+    );
+    let threw: unknown = null;
+    try {
+      await op.handler(mkCtx(true), { path: archiveObject });
+    } catch (e) {
+      threw = e;
+    }
+    expect(threw).toBeInstanceOf(OperationError);
+    expect((threw as OperationError).code).toBe('permission_denied');
+    expect(String((threw as Error).message)).toMatch(/source archive/i);
+  });
+
   test('no storage backend: typed storage_error BEFORE any files row', async () => {
     const op = operationsByName['file_upload'];
     const src = join(fixtureDir, 'nostore.txt');

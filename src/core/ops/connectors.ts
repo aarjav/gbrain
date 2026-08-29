@@ -14,14 +14,15 @@
 
 import type { Operation } from './contract.ts';
 import { OperationError } from './contract.ts';
+import { isConfigTruthy } from '../config.ts';
 import { connectorProviders } from '../connectors/registry.ts';
 import { credentialMode, resolveCredential } from '../connectors/credentials.ts';
 import {
+  activeWatermarkKey,
   authErrorAtKey,
   autoSyncKey,
-  isTruthy,
   lastSyncAtKey,
-  watermarkKey,
+  sourceIdKey,
 } from '../connectors/config-keys.ts';
 import { isConnectorProviderName } from '../connectors/registry.ts';
 import { runConnectorSync } from '../connectors/sync.ts';
@@ -48,6 +49,8 @@ const connectors_status: Operation = {
     const only = typeof p.provider === 'string' ? p.provider : undefined;
     const providers = connectorProviders.filter((prov) => !only || prov.name === only);
     const out = [];
+    const archiveSource = isConfigTruthy(await ctx.engine.getConfig('transcripts.archive_source'));
+    const sourceId = (await ctx.engine.getConfig(sourceIdKey())) || 'default';
     for (const prov of providers) {
       const resolved = resolveCredential(prov.name);
       out.push({
@@ -56,10 +59,11 @@ const connectors_status: Operation = {
         spec_target: { id: prov.specTarget.id, status: prov.specTarget.status, verified_at: prov.specTarget.verifiedAt },
         credential: resolved ? { present: true, source: resolved.source, expires_at: resolved.cred.expiresAt ?? null } : { present: false },
         credential_file_mode: credentialMode(prov.name), // 0o600 expected; null if absent
-        auto_sync: isTruthy(await ctx.engine.getConfig(autoSyncKey(prov.name))),
-        last_sync_at: (await ctx.engine.getConfig(lastSyncAtKey(prov.name))) || null,
+        auto_sync: isConfigTruthy(await ctx.engine.getConfig(autoSyncKey(prov.name))),
+        last_sync_at: (await ctx.engine.getConfig(lastSyncAtKey(prov.name, sourceId))) || null,
         auth_error_at: (await ctx.engine.getConfig(authErrorAtKey(prov.name))) || null,
-        watermark_iso: (await ctx.engine.getConfig(watermarkKey(prov.name))) || null,
+        source_id: sourceId,
+        watermark_iso: (await ctx.engine.getConfig(activeWatermarkKey(prov.name, archiveSource, sourceId))) || null,
       });
     }
     return { providers: out };

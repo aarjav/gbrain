@@ -18,6 +18,7 @@ import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 import { recordSpend, getTodaySpendCents } from '../src/core/spend-log.ts';
+import { transcriptSourceArchiveRoot } from '../src/core/transcripts/source-archive.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -92,6 +93,22 @@ describe('search_by_image op — D18 remote image_path ban', () => {
       { image_path: path },
     );
     expect(Array.isArray(results)).toBe(true);
+  });
+
+  test('rejects a transcript archive object for trusted local callers', async () => {
+    const archiveObject = join(
+      transcriptSourceArchiveRoot(),
+      'objects',
+      'aa',
+      'a'.repeat(64),
+    );
+    const err = await op().handler(
+      { engine, remote: false } as any,
+      { image_path: archiveObject },
+    ).catch((e: any) => e as Error);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('Transcript source archive objects cannot be used');
+    expect(fetchHandler).not.toBeNull();
   });
 });
 

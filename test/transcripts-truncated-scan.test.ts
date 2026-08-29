@@ -18,6 +18,7 @@ function stubAdapter(truncated: boolean): TranscriptAdapter {
   return {
     format: 'codex' as never,
     specTarget: 'codex' as never,
+    declaredTransformations: ['test_projection'],
     detect: () => true,
     // eslint-disable-next-line require-yield
     parse: async function* () {

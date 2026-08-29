@@ -46,21 +46,36 @@ gbrain autopilot --install
   ConnectorClient ── list (metadata, newest-first, stop at watermark−7d)
         │                 └─ archived second pass (ChatGPT)
         ▼
-  fetch each new conversation ──▶ spool (native-export shape, 0600, batched)
+  fetch each new conversation ──▶ spool (native-export shape, 0600)
+        │                              ├─ archive off: batched
+        │                              └─ archive on: one per conversation
         │                              │
         │                              ▼
-        │                    runTranscriptsIngest  (redact → slug → split → import)
+        │                    runTranscriptsIngest  (optional archive + pre-parse
+        │                              │             file receipt → redact → import)
         ▼                              │
-  watermark (config scalar) ◀──────────┘  advance ONLY on a fully clean run
-  connectors.<p>.watermark_iso           receipt → ingest_log; stamp last_sync_at
+  scoped watermark (config scalar) ◀──┘  advance ONLY on a fully clean run
+  connectors.<p>.watermark_v<projection>_<mode>_source_<source-id>_iso
+                                         receipt → ingest_log; stamp scoped last_sync
 ```
+
+The shared transcript renderer stamps message-segment schema 2 provenance:
+exact adapter `source_timestamp`, full-precision UTC `effective_timestamp`, and
+whether that effective time came from the message, session start, or previous
+message. The readable body anchor is explicitly normalized to UTC-minute
+precision; `source_file_read_complete` remains a separate, narrowly scoped
+source-byte read-coverage field.
 
 ### Incremental sync + gap-heal
 
-Each provider keeps a watermark in the **config table**
-(`connectors.<provider>.watermark_iso`) — the newest conversation update-time
-imported. Later runs list newest-first and stop at `watermark − windowDays`
-(default 7), so:
+Each provider and target brain source keeps a watermark in the **config table**,
+scoped by transcript projection version and source-archive mode
+(`connectors.<provider>.watermark_v<version>_<standard|archived>_source_<source-id>_iso`)
+— the newest conversation update-time imported into that source under those
+semantics. Historical unscoped keys are compatibility state, not the active
+checkpoint for a configured target source. This forces one honest backfill after
+a projection upgrade, archive opt-in, or `connectors.source_id` change. Later
+runs list newest-first and stop at `watermark − windowDays` (default 7), so:
 
 - only genuinely new conversations are fetched (detail fetches are the expensive
   part; the metadata list is cheap and paginated), and
@@ -70,7 +85,9 @@ imported. Later runs list newest-first and stop at `watermark − windowDays`
 The watermark advances **only on a fully clean run** (no fetch errors, no
 `--limit` cap, clean ingest). A `partial` run leaves it untouched so the next run
 heals. Re-imports are free (content-hash idempotency), so re-running is always
-safe.
+safe. The successful-sync heartbeat used by autopilot, status, and doctor is
+also scoped to the target source, so activity in one source cannot make another
+destination look fresh.
 
 The watermark is deliberately a config scalar, **not** `op_checkpoint`:
 `op_checkpoint` stores a completed-key set (no scalar timestamp) and GCs rows
@@ -94,7 +111,12 @@ off until you enable it.
   (default 1440).
 
 On PGLite (the default engine, no worker daemon) sync runs inline; on Postgres,
-`--background` submits a `connector-sync` minion job (single-flight per provider).
+`--background` submits a `connector-sync` minion job. Submission de-duplicates by
+provider + target source + hourly slot. Every real entry point (inline CLI,
+local op, autopilot, or worker) shares one renewable provider lease, so two
+sources cannot poll the same account or race its spools/watermarks concurrently.
+Cancellation reaches fetch, archive, adapter, and page/session boundaries; an
+aborted run remains partial and never stamps success state or starts embedding.
 
 ## Config keys
 
@@ -105,9 +127,10 @@ On PGLite (the default engine, no worker daemon) sync runs inline; on Postgres,
 | `connectors.embed_kickoff_min_pages` | `25` | Embed backfill after a run importing ≥ this many pages. |
 | `connectors.doctor_stale_hours` | `72` | `gbrain doctor` flags a stalled auto-sync past this. |
 | `connectors.<p>.auto_sync` | off | Opt-in scheduled sync for a provider. |
-| `connectors.<p>.last_sync_at` | — | Stamped each run (staleness gate). |
+| `connectors.<p>.last_sync_at_source_<source-id>` | — | Successful/nothing-new heartbeat for one target source (staleness gate). |
 | `connectors.<p>.auth_error_at` | — | Stamped on a dead credential. |
-| `connectors.<p>.watermark_iso` | — | Incremental watermark. |
+| `connectors.<p>.watermark_v<version>_<mode>_source_<source-id>_iso` | — | Source/projection/archive-scoped incremental watermark (managed internally). |
+| `transcripts.archive_source` | off | Preserve exact connector spool inputs before cleanup; uses the archived watermark scope. |
 
 Env override for a credential (incident escape hatch):
 `GBRAIN_CONNECTOR_<PROVIDER>_COOKIE` / `_TOKEN`.
@@ -120,11 +143,33 @@ Env override for a credential (incident escape hatch):
   network egress is to the provider's own host.
 - Transcripts are redacted (secret patterns) before any page is written, exactly
   as the export-file lane does; the spool is 0600 and pruned after ingest.
+- With archival off, fetched conversations use memory-bounded batch spools. With
+  `transcripts.archive_source` enabled, the connector instead writes one
+  collision-free 0600 native-export spool per conversation and assigns it a
+  stable opaque `connector://` logical identity, copies its exact bytes into the
+  protected content-addressed transcript archive, and prunes the physical spool
+  after ingest. This preserves the adapter input, not necessarily the provider's
+  raw HTTP response. If a process is killed before `finally`, the next spool use
+  reaps only strictly named crash leftovers older than two hours whose owner is
+  not active: current-process ownership is explicit, and another PID is kept
+  unless it is provably dead. Partial spool construction is cleaned immediately.
+- A hashed file receipt is committed before parsing, so an archived spool that
+  yields no sessions, drifts, or fails to parse remains attributable after
+  cleanup. Emitted conversations receive separate opaque receipts; receipt
+  revision filenames include both projection version and object digest.
+  Searchable page frontmatter keeps only stable archive
+  status/version/semantics and the opaque receipt key. Digest and size
+  stay in the private receipt and local per-file CLI outcome, so a changed
+  sibling in one export cannot churn an otherwise unchanged page.
 - These are ops-facing, local-only operations (the `connectors_status` /
   `connector_sync` ops are `localOnly` and never expose a credential over MCP).
 - You are syncing your own conversation data with your own account — the same
   data the provider's official export contains. Keep the cadence polite (daily
   default) so automated polling doesn't risk your account.
+- Archive modes and gbrain's path guards do not protect against an adversarial
+  process running as the same OS user with arbitrary filesystem/shell access.
+  Isolate untrusted agents under another user/container/sandbox; see the
+  [archive threat model](../designs/MEMPALACE_TRANSCRIPT_FIDELITY.md#same-user-boundary).
 
 ## Feasibility caveat (Cloudflare)
 

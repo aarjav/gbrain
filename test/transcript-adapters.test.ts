@@ -517,6 +517,42 @@ describe('claudeExportAdapter', () => {
     expect(s.messages[0].timestamp).toBe('2026-08-07T12:00:05.000Z');
     expect(diag.sessions).toBe(1);
   });
+
+  test('merges complementary flat/block text and exact-dedupes representations', async () => {
+    const d = tdir();
+    const p = join(d, 'claude-text-representations.json');
+    writeFileSync(p, JSON.stringify([{
+      uuid: 'claude-representations-1',
+      name: 'Representation fidelity',
+      created_at: '2026-08-07T12:00:00.000Z',
+      chat_messages: [
+        {
+          uuid: 'm-1',
+          sender: 'human',
+          created_at: '2026-08-07T12:00:01.000Z',
+          text: 'SHARED',
+          content: [
+            { type: 'text', text: 'SHARED' },
+            { type: 'image', source: { data: 'NON_TEXT' } },
+            { type: 'text', text: 'BLOCK_ONLY' },
+          ],
+        },
+        {
+          uuid: 'm-2',
+          sender: 'assistant',
+          created_at: '2026-08-07T12:00:02.000Z',
+          text: 'FLAT_ONLY',
+          content: [{ type: 'text', text: 'CONTENT_ONLY' }],
+        },
+      ],
+    }]));
+
+    const { sessions } = await drain(claudeExportAdapter.parse(p));
+    expect(sessions[0].messages.map((m) => m.text)).toEqual([
+      'SHARED\nBLOCK_ONLY',
+      'FLAT_ONLY\nCONTENT_ONLY',
+    ]);
+  });
 });
 
 // ── Source hygiene regression [the NUL-byte class] ──────────────────────────

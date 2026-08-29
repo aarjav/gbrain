@@ -104,6 +104,12 @@ interface MessageRow {
 export const hermesAdapter: TranscriptAdapter = {
   format: 'hermes',
   specTarget: HERMES_SPEC_TARGET,
+  declaredTransformations: [
+    'user_and_assistant_rows_only',
+    'json_block_arrays_flattened_to_text',
+    'other_roles_omitted',
+    'text_whitespace_trimmed',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.db')) return false;
@@ -111,6 +117,7 @@ export const hermesAdapter: TranscriptAdapter = {
   },
 
   async *parse(path: string, opts: ParseSessionsOpts = {}): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const cap = opts.maxBytes ?? HERMES_DB_HARD_CAP;
     const size = statSync(path).size;
     // The cap bounds the TOTAL copied (db + sidecars) — a runaway WAL can
@@ -189,7 +196,7 @@ export const hermesAdapter: TranscriptAdapter = {
                 session_id: row.id,
                 source: row.source ?? null,
                 cwd: row.cwd ?? null,
-                source_path: path,
+                source_path: sourcePath,
               },
             },
             messages,

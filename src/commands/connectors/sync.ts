@@ -14,7 +14,13 @@ import { runConnectorSync } from '../../core/connectors/sync.ts';
 import type { ConnectorSyncResult } from '../../core/connectors/sync.ts';
 import { connectorProviderNames, isConnectorProviderName } from '../../core/connectors/registry.ts';
 import { loadCredential } from '../../core/connectors/credentials.ts';
-import { sourceIdKey } from '../../core/connectors/config-keys.ts';
+import {
+  CONNECTOR_SYNC_JOB_BACKOFF_MS,
+  CONNECTOR_SYNC_JOB_BACKOFF_JITTER,
+  CONNECTOR_SYNC_JOB_MAX_ATTEMPTS,
+  connectorSyncJobIdempotencyKey,
+  sourceIdKey,
+} from '../../core/connectors/config-keys.ts';
 import type { ConnectorProviderName } from '../../core/connectors/types.ts';
 
 interface SyncFlags {
@@ -93,6 +99,9 @@ export async function runConnectorSyncCmd(engine: BrainEngine, args: string[]): 
       results.push(r);
       reporter.finish();
       if (!flags.json) printResult(r);
+      if (!['success', 'nothing_new', 'dry_run'].includes(r.status)) {
+        setCliExitVerdict(1);
+      }
     } catch (e) {
       reporter.finish();
       console.error(`connector sync ${p} failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -119,7 +128,13 @@ async function submitBackground(
   const job = await queue.add(
     'connector-sync',
     { provider, sourceId, full: flags.full, limit: flags.limit },
-    { idempotency_key: `connector-sync:${provider}:${slot}`, max_attempts: 2 },
+    {
+      idempotency_key: connectorSyncJobIdempotencyKey(provider, sourceId, slot),
+      max_attempts: CONNECTOR_SYNC_JOB_MAX_ATTEMPTS,
+      backoff_type: 'fixed',
+      backoff_delay: CONNECTOR_SYNC_JOB_BACKOFF_MS,
+      backoff_jitter: CONNECTOR_SYNC_JOB_BACKOFF_JITTER,
+    },
   );
   console.log(`Queued connector-sync for ${provider} (job ${job.id}). Track with \`gbrain jobs get ${job.id}\`.`);
   return true;
@@ -129,8 +144,11 @@ function printResult(r: ConnectorSyncResult): void {
   const i = r.ingest;
   console.log(
     `${r.provider}: ${r.status}` +
-      `  listed=${r.listed} fetched=${r.fetched} errors=${r.fetchErrors}` +
-      (i ? `  imported=${i.imported} skipped=${i.skipped} redactions=${i.redactions}` : '') +
+      `  listed=${r.listed} fetched=${r.fetched}` +
+      (i
+        ? ` errors(fetch=${r.fetchErrors} pages=${i.pagesErrored} sessions=${i.sessionsErrored} files=${i.erroredFiles})` +
+          `  imported=${i.imported} skipped=${i.skipped} redactions=${i.redactions}`
+        : ` errors(fetch=${r.fetchErrors})`) +
       (r.watermarkAdvancedTo ? `  watermark→${r.watermarkAdvancedTo}` : '') +
       (r.embedKickoff !== 'none' && r.embedKickoff !== 'below_threshold' ? `  embed:${r.embedKickoff}` : ''),
   );

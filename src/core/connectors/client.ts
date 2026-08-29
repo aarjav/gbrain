@@ -46,8 +46,8 @@ export interface ConnectorClientOpts {
   baseUrl: string;
   /** Auth headers (bearer and/or Cookie), re-read per request. */
   headers: () => Promise<Record<string, string>>;
-  /** 401 → this refreshes the credential (re-mint accessToken from cookie / oauth grant) → retry once. */
-  refresh?: () => Promise<boolean>;
+  /** 401 → refresh the credential, honoring the request's cancellation signal, then retry once. */
+  refresh?: (signal?: AbortSignal) => Promise<boolean>;
   /** Polite spacing between requests, ms. Default 700. */
   minDelayMs?: number;
   /** Test seam. Default global fetch. */
@@ -82,7 +82,7 @@ export class ConnectorClient {
   private readonly baseUrl: string;
   private readonly origin: string;
   private readonly headers: () => Promise<Record<string, string>>;
-  private readonly refresh?: () => Promise<boolean>;
+  private readonly refresh?: (signal?: AbortSignal) => Promise<boolean>;
   private readonly minDelayMs: number;
   private readonly fetchImpl: ConnectorFetch;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -154,7 +154,7 @@ export class ConnectorClient {
         if (this.refresh && !refreshed) {
           this.log(`[connector] ${c.detail}; refreshing credential and retrying once`);
           refreshed = true;
-          const ok = await this.refresh();
+          const ok = await this.refresh(opts.signal);
           if (ok) continue;
         }
         throw new ConnectorAuthError(`${c.detail} (${pathOrUrl})`);

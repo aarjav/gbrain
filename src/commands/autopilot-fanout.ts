@@ -31,6 +31,7 @@
  */
 
 import type { BrainEngine, SourceRow } from '../core/engine.ts';
+import { isConfigTruthy } from '../core/config.ts';
 import type { MinionQueue } from '../core/minions/queue.ts';
 import { SOURCE_FRESHNESS_PHASES, MAINTENANCE_PHASES, LAST_GLOBAL_AT_KEY } from '../core/cycle.ts';
 import { sourceConfigHasRemoteUrl } from '../core/sources-load.ts';
@@ -666,9 +667,12 @@ export async function maybeDispatchConnectorSyncs(
     lastSyncAtKey,
     syncFloorMinKey,
     sourceIdKey,
-    isTruthy,
     isConnectorSyncStale,
     DEFAULT_SYNC_FLOOR_MIN,
+    connectorSyncJobIdempotencyKey,
+    CONNECTOR_SYNC_JOB_BACKOFF_MS,
+    CONNECTOR_SYNC_JOB_BACKOFF_JITTER,
+    CONNECTOR_SYNC_JOB_MAX_ATTEMPTS,
   } = await import('../core/connectors/config-keys.ts');
 
   let floorMin = DEFAULT_SYNC_FLOOR_MIN;
@@ -683,13 +687,13 @@ export async function maybeDispatchConnectorSyncs(
   for (const provider of connectorProviderNames()) {
     const cred = loadCredential(provider);
     if (!cred) continue; // no credential → nothing to sync
-    if (!isTruthy(await engine.getConfig(autoSyncKey(provider)))) continue; // opt-in only
+    if (!isConfigTruthy(await engine.getConfig(autoSyncKey(provider)))) continue; // opt-in only
     // A dead cookie stamps auth_error_at; skip until the user re-auths (a fresh
     // credential's savedAt will be newer than the stale error).
     const authErrorAt = await engine.getConfig(authErrorAtKey(provider));
     if (authErrorAt && cred.savedAt && authErrorAt > cred.savedAt) continue;
 
-    const lastSyncAt = await engine.getConfig(lastSyncAtKey(provider));
+    const lastSyncAt = await engine.getConfig(lastSyncAtKey(provider, sourceId));
     if (!isConnectorSyncStale(lastSyncAt, nowMs, floorMin)) continue;
 
     const job = await queue.add(
@@ -697,8 +701,11 @@ export async function maybeDispatchConnectorSyncs(
       { provider, sourceId },
       {
         queue: 'default',
-        idempotency_key: `connector-sync:${provider}:${opts.slot}`,
-        max_attempts: 2,
+        idempotency_key: connectorSyncJobIdempotencyKey(provider, sourceId, opts.slot),
+        max_attempts: CONNECTOR_SYNC_JOB_MAX_ATTEMPTS,
+        backoff_type: 'fixed',
+        backoff_delay: CONNECTOR_SYNC_JOB_BACKOFF_MS,
+        backoff_jitter: CONNECTOR_SYNC_JOB_BACKOFF_JITTER,
         timeout_ms: opts.timeoutMs,
         maxPending: 1,
       },

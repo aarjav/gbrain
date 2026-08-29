@@ -105,6 +105,11 @@ export function mapOpenclawLine(entry: unknown): OpenclawLineResult {
 export const openclawAdapter: TranscriptAdapter = {
   format: 'openclaw',
   specTarget: OPENCLAW_SPEC_TARGET,
+  declaredTransformations: [
+    'user_and_assistant_text_blocks_only',
+    'non_text_and_control_records_omitted',
+    'text_whitespace_trimmed',
+  ],
 
   detect(path: string, sample: Buffer): boolean {
     if (!path.endsWith('.jsonl') || isOpenclawCheckpointFile(path)) return false;
@@ -119,6 +124,7 @@ export const openclawAdapter: TranscriptAdapter = {
   },
 
   async *parse(path: string, opts: ParseSessionsOpts = {}): AsyncGenerator<ParsedSession, FileDiagnostics> {
+    const sourcePath = opts.sourcePath ?? path;
     const cap = opts.maxBytes ?? TRANSCRIPT_JSONL_HARD_CAP;
     const size = statSync(path).size;
     if (size > cap) {
@@ -155,14 +161,14 @@ export const openclawAdapter: TranscriptAdapter = {
     let sessions = 0;
     if (messages.length > 0) {
       sessions = 1;
-      const sid = sessionId || basename(path, '.jsonl');
+      const sid = sessionId || basename(sourcePath, '.jsonl');
       yield {
         meta: {
           harness: 'openclaw',
           sessionId: sid,
           cwd,
           startedAt: startedAt || messages[0].timestamp || undefined,
-          raw: { session_id: sid, cwd: cwd ?? null, source_path: path },
+          raw: { session_id: sid, cwd: cwd ?? null, source_path: sourcePath },
         },
         messages,
       };

@@ -33,6 +33,10 @@ describe('KNOWN_CONFIG_KEYS', () => {
     expect(KNOWN_CONFIG_KEYS).toContain('search.cache.enabled');
   });
 
+  test('registers the transcript source-archive opt-in', () => {
+    expect(KNOWN_CONFIG_KEYS).toContain('transcripts.archive_source');
+  });
+
   // Regression: `sources.default` is read by source-resolver.ts tier 5 on
   // every unqualified call and written by `gbrain sources default <id>`, yet
   // it was absent from this list — so `gbrain config set sources.default`

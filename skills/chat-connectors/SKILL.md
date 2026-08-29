@@ -85,11 +85,39 @@ gbrain conversation-parser scan conversations/chatgpt/<slug>   # validate one pa
 gbrain connectors sync chatgpt --full          # import everything
 ```
 
-Sync is incremental: a per-provider watermark (`connectors.<provider>.watermark_iso`
-in the config table — durable, never GC'd) records the newest conversation
-imported; later runs fetch only what changed, plus a 7-day trailing window so an
+Sync is incremental: each provider + target brain source has its own watermark
+in the config table. It is also scoped by transcript projection version and
+source-archive mode
+(`connectors.<provider>.watermark_v<version>_<standard|archived>_source_<source-id>_iso`),
+so a projection upgrade, archive opt-in, or `connectors.source_id` change
+performs one full backfill instead of silently inheriting incompatible state.
+Later runs fetch only what changed, plus a 7-day trailing window so an
 edited-just-behind-the-watermark conversation still heals. Re-imports are free
-(content-hash idempotency), so re-running is always safe.
+(content-hash idempotency), so re-running is always safe. The successful-sync
+heartbeat used by status/doctor/autopilot is source-scoped too.
+
+If `transcripts.archive_source=true`, the connector writes one collision-free
+0600 native-export spool per fetched conversation instead of a batch spool and
+assigns it a stable opaque `connector://` logical identity. Gbrain archives the
+exact adapter-input bytes and commits a hashed file receipt before parsing, then
+writes a separate opaque conversation receipt for every emitted session;
+receipt revision filenames include projection version and object digest. This
+is evidence for the parser input, not a claim to preserve raw HTTP responses.
+Searchable pages use message-segment schema 2 to retain the exact source
+timestamp, full-precision effective UTC time, and message/session-start/previous
+time provenance even though readable anchors normalize to UTC-minute precision.
+Searchable `source_archive` page frontmatter keeps only stable
+status/version/semantics and the opaque receipt key; object digest/size
+remain in the private receipt and local per-file CLI outcome. The physical spool
+is pruned after ingest. A process killed before cleanup can leave a spool, but a
+later spool use reaps only strictly named leftovers older than two hours and
+preserves explicit current-process owners and any other PID not provably dead.
+All real sync entry points share a renewable provider lease; cancellation stops
+new archive/session/page work and cannot stamp success state or start embedding.
+Archive permissions and path guards do not
+protect against an adversarial process with arbitrary same-user filesystem/shell
+access; isolate untrusted agents from `GBRAIN_HOME` with a separate user,
+container, or sandbox.
 
 ## Automation Setup (opt-in)
 
@@ -151,11 +179,15 @@ This skill guarantees:
 - Credentials are stored file-plane at `~/.gbrain/connectors/<provider>.json`
   (0600, dir 0700), never in the DB / config planes / `sources.config` / any op
   payload; `connectors status` shows provenance and expiry only.
-- Sync is incremental: a durable config-scalar watermark plus a trailing-window
-  re-list; the watermark advances ONLY on a fully clean run (no fetch errors, no
-  `--limit` cap, clean ingest), so a partial run never creates a silent gap.
+- Sync is incremental: a provider+target-source+projection+archive-scoped
+  config-scalar watermark plus a trailing-window re-list; the watermark advances
+  ONLY on a fully clean run (no fetch errors, no `--limit` cap, clean ingest),
+  so a partial run never creates a silent gap. The success heartbeat is scoped
+  to the same target source.
 - `--dry-run` fetches nothing and writes nothing; `--limit N` caps a run and does
   not advance the watermark.
+- Inline, local-op, autopilot, and background syncs are provider-single-flight;
+  contention stays retryable rather than becoming a false success.
 - Scheduled auto-sync is opt-in per provider (`connectors.<provider>.auto_sync`),
   daily by default, credential-gated and auth-error-gated; it fires for nobody
   who has not enabled it.
@@ -163,7 +195,9 @@ This skill guarantees:
   the export-file lane — never a silent failure or a retry loop.
 - Health (re-auth-needed / stalled / drift) surfaces in `gbrain doctor`.
 - No real names in examples or reports; the imported transcript is the user's
-  private content and stays exact.
+  private content. Searchable pages preserve the complete stored redacted
+  projection and declare adapter transformations rather than claiming raw-wire
+  exactness.
 
 ## Anti-Patterns
 

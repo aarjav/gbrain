@@ -1126,8 +1126,7 @@ export async function loadConfigWithEngine(
 
 /**
  * v0.37 (D6): canonical list of known config keys for `gbrain config set`
- * validation. Includes both the static GBrainConfig fields (file plane)
- * and well-known DB-plane keys.
+ * validation. Includes static GBrainConfig fields and well-known DB-plane keys.
  *
  * This is NOT a runtime allow-list applied to reads — gateway/reader code
  * still tolerates extra keys. It's the suggestion source for "did you mean"
@@ -1183,6 +1182,7 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   'sync.repo_path',
   'import.require_configured_root',
   'sync.last_commit',
+  'transcripts.archive_source', // Source-archive DB opt-in; canonical boolean truthiness.
   // Opt-out for the put_page/capture disk write-through (write-through.ts):
   // 'false' makes every page write DB-only. For brains whose host repo is a
   // shared working tree where stray root-level .md artifacts are unwanted.
